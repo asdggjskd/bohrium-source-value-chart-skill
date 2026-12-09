@@ -1,0 +1,18 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Scientific chart result",
+  "type": "object",
+  "required": ["case_id", "parse", "case_status", "artifact", "evidence", "verification", "change_log", "missing_information", "uncertainty"],
+  "properties": {
+    "case_id": {"type": "string"},
+    "parse": {"type": "object", "required": ["status", "notes"]},
+    "case_status": {"enum": ["complete", "incomplete", "blocked", "failed"]},
+    "artifact": {"type": "object"},
+    "evidence": {"type": "array"},
+    "verification": {"type": "array"},
+    "change_log": {"type": "array"},
+    "missing_information": {"type": "array"},
+    "uncertainty": {"type": "array"}
+  },
+  "additionalProperties": true
+}

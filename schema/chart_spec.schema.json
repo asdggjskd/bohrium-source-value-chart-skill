@@ -1,0 +1,96 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Source-bound chart specification",
+  "type": "object",
+  "anyOf": [{"required": ["panels"]}, {"required": ["edit"]}],
+  "properties": {
+    "case_id": {"type": "string"},
+    "title": {"type": "string"},
+    "caption": {"type": "string"},
+    "style": {"type": "object"},
+    "number_format": {"type": "string"},
+    "panels": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "type": "object",
+        "required": ["panel_id", "chart_type", "series"],
+        "properties": {
+          "panel_id": {"type": "string"},
+          "title": {"type": "string"},
+          "chart_type": {"enum": ["bar", "line", "scatter", "box", "heatmap"]},
+          "x_label": {"type": "string"},
+          "y_label": {"type": "string"},
+          "x_unit": {"type": "string"},
+          "y_unit": {"type": "string"},
+          "x_scale": {"enum": ["linear", "log"]},
+          "y_scale": {"enum": ["linear", "log"]},
+          "number_format": {"type": "string"},
+          "show_values": {"type": "boolean"},
+          "error_type": {"enum": ["SD", "SEM", "CI95", "CI90", "CI99", "none"]},
+          "significance_meaning": {"type": "string"},
+          "series": {
+            "type": "array",
+            "minItems": 1,
+            "items": {
+              "type": "object",
+              "required": ["name", "rows"],
+              "properties": {
+                "name": {"type": "string"},
+                "name_en": {"type": "string"},
+                "error_type": {"type": "string"},
+                "rows": {
+                  "type": "array",
+                  "minItems": 1,
+                  "items": {
+                    "type": "object",
+                    "required": ["x", "y", "source"],
+                    "properties": {
+                      "x": {}, "y": {"type": ["number", "null"]},
+                      "err": {"type": ["number", "null"]},
+                      "n": {"type": ["integer", "null"]},
+                      "significance": {"type": ["string", "null"]},
+                      "display_value": {"type": "string"},
+                      "box": {"type": "object"},
+                      "source": {
+                        "type": "object",
+                        "required": ["table", "column", "row", "raw_value"],
+                        "properties": {
+                          "table": {"type": "string"}, "column": {"type": "string"},
+                          "row": {"type": "integer", "minimum": 1}, "raw_value": {},
+                          "file": {"type": "string"}, "x_column": {"type": "string"},
+                          "error_column": {"type": "string"}, "n_column": {"type": "string"},
+                          "operands": {"type": "array"}
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "edit": {
+      "type": "object",
+      "required": ["source_svg", "operations"],
+      "properties": {
+        "source_svg": {"type": "string"},
+        "operations": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": ["op", "element_id"],
+            "properties": {
+              "op": {"enum": ["set_text", "set_attribute"]},
+              "element_id": {"type": "string"}, "text": {"type": "string"},
+              "attribute": {"type": "string"}, "value": {"type": "string"},
+              "source": {"type": "object"}
+            }
+          }
+        }
+      }
+    }
+  }
+}

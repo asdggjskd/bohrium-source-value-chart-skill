@@ -1,0 +1,30 @@
+{
+  "case_id": "synthetic-example-not-a-test-answer",
+  "output_contract": {
+    "case_id": "input case identifier",
+    "editable_source": "path to editable SVG",
+    "exports": "PDF and PNG paths",
+    "data_map": "mark to source mapping",
+    "annotation_check": "six annotation checks",
+    "evidence": "source evidence"
+  },
+  "chart": {
+    "title": "SYNTHETIC EXAMPLE — illustrative values only",
+    "chart_type": "bar",
+    "x_label": "Treatment",
+    "y_label": "Response (%)",
+    "error_type": "SD",
+    "show_values": true
+  },
+  "tables": [
+    {
+      "name": "synthetic_table",
+      "columns": ["Treatment", "Response (%)", "SD", "n"],
+      "rows": [
+        ["Control", 42.1, 2.0, 3],
+        ["Treatment A", 55.8, 2.4, 3],
+        ["Treatment B", 61.3, 3.1, 3]
+      ]
+    }
+  ]
+}

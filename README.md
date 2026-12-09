@@ -1,2 +1,56 @@
-# bohrium-source-value-chart-skill
-Source-bound scientific chart Skill with editable SVG, bidirectional data mapping, annotation checks, and verified exports.
+# Source Value Chart Skill
+
+一个以数据溯源为先的科研图表生成与编辑 Skill。它将源数据编译为显式图表规范和 `data_map.json`，再由同一映射渲染可编辑 SVG，并从该 SVG 导出 PDF/PNG。适用于柱状图、折线图、散点图、箱线图、热图和多面板组合图。
+
+## 调用
+
+```sh
+python3 run.py --case /input/case.json --out /app/output
+```
+
+自动推断仅是草稿。需要人工或 Agent 判断时，修改第一次运行产生的 `chart_spec.json`：
+
+```sh
+python3 run.py --case /input/case.json --out /app/output --spec /app/work/chart_spec.json
+```
+
+规范字段见 `schema/chart_spec.schema.json`，合成示例见 `examples/`（不是正式案例答案）。
+
+## 输入
+
+支持 case JSON 内嵌表格，以及运行时提供的 CSV、TSV、JSON、XLSX、TXT/MD 表格和 SVG。XLSX 优先使用 openpyxl；不可用时使用内置 ZIP/XML 只读解析器。公式只读取文件中已有的缓存值，不执行公式。PDF 中的科学数据须先由运行环境中的 PDF 工具真实提取，再转录为带来源定位的规范；不能从位图估数。
+
+## 输出
+
+| 文件 | 用途 |
+|---|---|
+| `result.json` | 状态、全部 `output_contract` 根字段、产物、证据、不确定性和修改记录 |
+| `figure.svg` | 分层、带稳定元素 ID 和真实文本的可编辑矢量源文件 |
+| `figure.pdf` / `figure.png` | 从同一 SVG 导出的投稿/检查版本 |
+| `chart_spec.json` | 唯一图表中间表示，含显式变换和格式规则 |
+| `data_map.json` | 图元与表/列/行/原值的双向映射，包含全部显示数值 |
+| `annotation_check.json` | 单位与轴、量级、图例、误差线、显著性、样本量六项 pass/fail |
+| `source_manifest.json` / `evidence.json` | 来源版本、哈希和逐项证据定位 |
+| `render_audit.json` / `verification.json` | 图元覆盖、导出有效性、字体及源一致性检查 |
+| `probe.json` | 当前运行环境实际可用的库、命令和字体 |
+| `reproduce.sh` | 使用相同 case 和规范复跑的命令 |
+
+## 方法和边界
+
+- 所有统计变换、单位变换、误差计算、箱线统计和数字格式化均在生成 `data_map` 前或生成该映射时完成；渲染器不访问原始表格。
+- 不自动选择显著性检验，不猜测 SD/SEM/CI，不生成 p 值。误差含义、显著性含义及样本量没有来源时，相应检查失败或明确标记缺失。
+- 缺失值不会被替换为零。默认推断不执行聚合、排序、插值或单位换算；这些操作必须在规范中显式声明。
+- 字体回退只选择本机实际存在且覆盖所需字形的字体，不把未经核验的机器翻译当作等价替代。缺少 CJK 字形覆盖时会阻断并记录原因，避免输出方框。
+- SVG 编辑按元素 ID 执行显式 `set_text`/`set_attribute` 操作，保留未指定元素并保存 `source_original.svg`；数值修改须带表/列/行来源，`edit.annotation_review` 必须为六项检查分别给出结果和证据。不支持通过像素位置反推精确数值。
+
+## 导出降级
+
+SVG 是唯一图形来源。PDF/PNG 导出依次尝试 CairoSVG、rsvg-convert、PyMuPDF；PyMuPDF 也可将生成的 PDF 渲染为 PNG。所有实际采用或失败的后端均写入验证记录。只生成 SVG 不代表完整完成。
+
+## 包自检
+
+```sh
+python3 check_pack.py /path/to/source-value-chart-skill
+```
+
+包只包含 UTF-8/LF 文本资源，不依赖个人绝对路径、网络访问、预制答案或运行时安装。

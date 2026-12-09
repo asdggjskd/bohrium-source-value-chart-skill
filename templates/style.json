@@ -1,0 +1,9 @@
+{
+  "canvas": {"panel_width": 760, "panel_height": 520, "gap_x": 100, "gap_y": 100, "margin_left": 120, "margin_right": 45, "margin_top": 80, "margin_bottom": 120},
+  "fonts": {"family": "Noto Sans CJK SC", "fallbacks": ["Source Han Sans SC", "Microsoft YaHei", "SimHei", "Arial", "DejaVu Sans"], "title_size": 22, "axis_size": 16, "tick_size": 13, "legend_size": 14, "value_size": 11},
+  "colors": ["#0072B2", "#D55E00", "#009E73", "#CC79A7", "#56B4E9", "#E69F00", "#332288", "#999999"],
+  "heatmap_colors": ["#F7FBFF", "#C6DBEF", "#6BAED6", "#2171B5", "#08306B"],
+  "lines": {"axis_width": 1.2, "mark_width": 2.0, "error_width": 1.3, "grid_width": 0.6},
+  "export": {"png_dpi": 200, "background": "#FFFFFF", "color_space": "RGB"},
+  "number_format": ".12g"
+}

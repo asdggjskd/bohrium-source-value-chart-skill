@@ -1,0 +1,14 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Minimum runtime case envelope (actual output_contract is authoritative)",
+  "type": "object",
+  "required": ["case_id", "output_contract"],
+  "properties": {
+    "case_id": {"type": "string"},
+    "output_contract": {"type": ["object", "array"]},
+    "tables": {"type": ["array", "object"]},
+    "attachments": {"type": ["array", "object"]},
+    "chart": {"type": "object"}
+  },
+  "additionalProperties": true
+}
