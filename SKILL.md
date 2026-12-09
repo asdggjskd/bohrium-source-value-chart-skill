@@ -8,8 +8,8 @@ description: Create or edit source-bound scientific charts from supplied tables,
 ## Workflow
 1. Read `/input/case.json`, `/input/task.md`, and every actual supplied material. Treat the task and its `output_contract` as authoritative; never infer scientific values from filenames or domain labels.
 2. Run `python3 /skills/weekly-skill/run.py --case /input/case.json --out /app/output` from any working directory. Work files may go under `/app/work`.
-3. Inspect `probe.json`, `source_manifest.json`, `chart_spec.json`, `data_map.json`, and `missing_information` in `result.json`. The first run also writes a valid partial result early.
-4. Compare `chart_spec.json` with the requested chart type, source rows, units, grouping, panels, style, and edit instructions. Automatic column/chart inference is only a draft.
+3. Inspect `probe.json`, sources, editable `chart_spec.json`, actual-render `chart_spec.compiled.json`, `data_map.json`, and `missing_information` in `result.json`. The first run writes a valid partial result early.
+4. Compare the uncompiled specification with requested chart type, source rows, units, grouping, panels, style, and edit instructions. Automatic inference is only a draft; never apply a recorded transform twice during reproduction.
 5. If any interpretation needs scientific judgement, edit a copy of `chart_spec.json` under `/app/work`, using `schema/chart_spec.schema.json`; then run with `--spec /app/work/chart_spec.json`. Add only exact values transcribed from supplied sources, each with table/column/row locators. For PDF sources, use actual extracted tables or text; never estimate values from pixels.
 6. For an existing editable SVG, use the `edit` specification to apply only requested `set_text`/`set_attribute` operations by element ID. Preserve unrelated elements, record old/new values, and supply evidence-backed `annotation_review` entries for all six checks; do not redraw from visual estimates.
 7. Re-run after corrections. Confirm `figure.svg` has real `<text>` and grouped marks, and that `figure.pdf` and `figure.png` are genuine exports from that same SVG.

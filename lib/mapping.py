@@ -62,23 +62,30 @@ def _sample_size_display(panel):
                 pairs.append((quote_cell(row.get("x")), series.get("name"), row["n"]))
     if not pairs:
         return ""
+    total_rows = sum(len(series.get("rows", [])) for series in panel.get("series", []))
+    complete_n = len(pairs) == total_rows
     unique_n = sorted({item[2] for item in pairs})
-    if len(unique_n) == 1:
+    if complete_n and len(unique_n) == 1:
         return "n = %d per plotted group" % unique_n[0]
     if len(pairs) <= 12:
-        return "n: " + "; ".join("%s/%s=%d" % pair for pair in pairs)
+        suffix = "" if complete_n else "; n unspecified for remaining groups"
+        return "n: " + "; ".join("%s/%s=%d" % pair for pair in pairs) + suffix
     return "Sample sizes vary by group; see n in data_map.json"
 
 
 def _primary_entry(panel, series, row, mark_id, source):
     value = as_float(row.get("y"))
+    error_value = as_float(row.get("err"))
+    if error_value is not None and not math.isfinite(error_value):
+        error_value = None
     entry = {
         "mark": mark_id, "mark_type": panel.get("chart_type"), "panel": panel.get("panel_id"),
         "series": series.get("name"), "series_id": series.get("series_id"),
         "table": source.get("table"), "column": source.get("column"), "row": source.get("row"),
         "file": source.get("file"), "value": value, "raw_value": source.get("raw_value"),
-        "x": row.get("x"), "y": value, "err": as_float(row.get("err")), "n": row.get("n"),
+        "x": row.get("x"), "y": value, "err": error_value, "n": row.get("n"),
         "significance": row.get("significance"), "source": source,
+        "error_type": series.get("error_type") or panel.get("error_type"),
         "display_value": format_number(value, panel.get("number_format") or ".12g"),
         "display_x": format_number(as_float(row.get("x")), panel.get("number_format") or ".12g") if as_float(row.get("x")) is not None and panel.get("chart_type") in {"line", "scatter"} else quote_cell(row.get("x")),
         "auxiliary": [], "box": row.get("box")
@@ -117,8 +124,14 @@ def _entry_source_keys(entry):
 def _panel_annotation_notes(panel, panel_map, error_marks):
     notes = []
     if error_marks:
-        error_type = panel.get("error_type") or next((series.get("error_type") for series in panel.get("series", []) if series.get("error_type")), None)
-        notes.append("Error bars: " + (error_type or "meaning unspecified"))
+        by_series = OrderedDict()
+        for mark in error_marks:
+            by_series.setdefault(mark.get("series"), set()).add(mark.get("error_type") or "meaning unspecified")
+        definitions = []
+        for series_name, meanings in by_series.items():
+            definitions.append("%s=%s" % (series_name, "/".join(sorted(meanings))))
+        preview = "Error bars: " + "; ".join(definitions)
+        notes.append(preview if len(definitions) > 1 else preview.replace(list(by_series)[0] + "=", "", 1))
     if panel_map.get("sample_size_display"):
         notes.append(panel_map["sample_size_display"])
     has_significance = any(row.get("significance") for series in panel.get("series", []) for row in series.get("rows", []))
@@ -143,13 +156,20 @@ def build_data_map(spec, manifest=None):
         panel["number_format"] = panel.get("number_format") or global_format
         panel_marks = []
         chart_type = panel.get("chart_type")
+        declared_numeric_x = chart_type in {"line", "scatter"} and (chart_type == "scatter" or any(as_float(row.get("x")) is not None and math.isfinite(as_float(row.get("x"))) for entry in panel.get("series", []) for row in entry.get("rows", [])))
         for s_index, series in enumerate(panel.get("series", []), 1):
             series["series_id"] = str(series.get("series_id") or "s%d" % s_index)
             for r_index, row in enumerate(series.get("rows", []), 1):
+                if declared_numeric_x:
+                    mapped_x = as_float(row.get("x"))
+                    if mapped_x is None or not math.isfinite(mapped_x):
+                        issues.append({"field": "panels.%s.%s.rows[%d].x" % (panel_id, series.get("name"), r_index), "reason": "numeric x is missing or invalid; row omitted instead of converting panel to categorical coordinates", "blocking": False})
+                        continue
                 source = row.get("source", {})
                 mark_id = "%s-%s-%s-%d" % (safe_id(panel_id), safe_id(series["series_id"]), {"bar": "bar", "line": "point", "scatter": "point", "box": "box", "heatmap": "cell"}.get(chart_type, "mark"), r_index)
-                if as_float(row.get("y")) is None and not row.get("box"):
-                    issues.append({"field": "panels.%s.%s.rows[%d]" % (panel_id, series.get("name"), r_index), "reason": "missing or non-numeric y was not converted to zero or drawn", "blocking": False})
+                mapped_y = as_float(row.get("y"))
+                if (mapped_y is None or not math.isfinite(mapped_y)) and not row.get("box"):
+                    issues.append({"field": "panels.%s.%s.rows[%d]" % (panel_id, series.get("name"), r_index), "reason": "missing, non-numeric, or non-finite y was not converted to zero or drawn", "blocking": False})
                     continue
                 entry = _primary_entry(panel, series, row, mark_id, source)
                 if source.get("file") in manifest_hash:
@@ -206,7 +226,7 @@ def build_data_map(spec, manifest=None):
             domain_low, domain_high, tick_values = _nice_axis(low, high, include_zero=chart_type == "bar")
         y_ticks = [{"tick": "%s-y-tick-%d" % (panel_id, index), "value": value, "label": format_number(value, panel["number_format"])} for index, value in enumerate(tick_values, 1)]
         categorical = _categories(panel.get("series", []))
-        numeric_x = chart_type in {"line", "scatter"} and all(as_float(value) is not None for value in categorical)
+        numeric_x = declared_numeric_x and categorical and all(as_float(value) is not None and math.isfinite(as_float(value)) for value in categorical)
         x_ticks, x_domain = [], None
         if numeric_x:
             x_values = [as_float(value) for value in categorical]

@@ -53,7 +53,21 @@ def annotation_checks(spec, data_map, svg_text):
             scale_errors.append(panel.get("panel_id") + ": nonpositive log domain")
         for tick in panel.get("y_ticks", []):
             if tick["value"] < low - 1e-9 or tick["value"] > high + 1e-9:
-                scale_errors.append(panel.get("panel_id") + ": tick outside domain")
+                scale_errors.append(panel.get("panel_id") + ": y tick outside domain")
+        if panel.get("x_kind") == "numeric":
+            x_domain = panel.get("x_domain") or []
+            if len(x_domain) != 2 or not all(isinstance(value, (int, float)) and math.isfinite(value) for value in x_domain) or x_domain[1] <= x_domain[0]:
+                scale_errors.append(panel.get("panel_id") + ": invalid x domain")
+            else:
+                if panel.get("x_scale") == "log" and x_domain[0] <= 0:
+                    scale_errors.append(panel.get("panel_id") + ": nonpositive log x domain")
+                for tick in panel.get("x_ticks", []):
+                    if tick["value"] < x_domain[0] - 1e-9 or tick["value"] > x_domain[1] + 1e-9:
+                        scale_errors.append(panel.get("panel_id") + ": x tick outside domain")
+        elif panel.get("x_scale") == "log":
+            scale_errors.append(panel.get("panel_id") + ": categorical coordinates cannot use log x")
+        if panel.get("chart_type") == "heatmap" and panel.get("y_scale") == "log":
+            scale_errors.append(panel.get("panel_id") + ": log heatmap color mapping is not supported")
     add("scale_and_magnitude", "Coordinates, tick ranges and scale preserve source magnitude without silent conversion", not scale_errors,
         "Linear/log domains and finite tick labels agree with data_map; transformations require explicit operands" if not scale_errors else "; ".join(scale_errors))
 
@@ -75,10 +89,8 @@ def annotation_checks(spec, data_map, svg_text):
     error_marks = [entry for entry in data_map.get("auxiliary_marks", []) if entry.get("mark_type") == "error_bar"]
     error_errors = []
     if error_marks:
-        for panel in spec.get("panels", []):
-            own = [mark for mark in error_marks if mark.get("panel") == panel.get("panel_id")]
-            if own and not panel.get("error_type") and not any(series.get("error_type") for series in panel.get("series", [])):
-                error_errors.append(str(panel.get("panel_id")) + ": error meaning unspecified")
+        if any(not mark.get("error_type") for mark in error_marks):
+            error_errors.append("one or more error marks has no explicit SD/SEM/CI meaning")
         if any(mark.get("value") is None or mark.get("value") < 0 for mark in error_marks):
             error_errors.append("negative or missing error magnitude")
     add("error_bar_semantics", "Error bars are present only from source/explicit aggregation and labelled SD/SEM/CI", not error_errors,
@@ -241,3 +253,27 @@ def synchronize_status(result, contract, status):
 
 def contract_missing_fields(result, contract):
     return [key for key in contract_keys(contract) if key not in result]
+
+
+def contract_type_errors(result, contract):
+    errors = []
+    for key in contract_keys(contract):
+        description = contract_description(contract, key)
+        if not isinstance(description, dict) or key not in result:
+            continue
+        expected = description.get("type")
+        expected_types = expected if isinstance(expected, list) else [expected]
+        value = result[key]
+        matches = []
+        for type_name in expected_types:
+            matches.append({
+                "string": isinstance(value, str), "array": isinstance(value, list),
+                "object": isinstance(value, dict), "boolean": isinstance(value, bool),
+                "number": isinstance(value, (int, float)) and not isinstance(value, bool),
+                "integer": isinstance(value, int) and not isinstance(value, bool),
+                "null": value is None,
+                None: True
+            }.get(type_name, True))
+        if expected_types and not any(matches):
+            errors.append({"field": key, "expected_type": expected, "actual_type": type(value).__name__, "reason": "output_contract value has the wrong declared type", "blocking": True})
+    return errors

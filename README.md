@@ -2,13 +2,19 @@
 
 一个以数据溯源为先的科研图表生成与编辑 Skill。它将源数据编译为显式图表规范和 `data_map.json`，再由同一映射渲染可编辑 SVG，并从该 SVG 导出 PDF/PNG。适用于柱状图、折线图、散点图、箱线图、热图和多面板组合图。
 
+## 对应评测作品
+
+本仓库对应 Agentic Science Playground `challenge-1bd90d8a`（科研数据图表生成与编辑 Skill）的本次提交作品。作品入口是根目录的 [`SKILL.md`](SKILL.md) 与 [`run.py`](run.py)；完整模块位于 [`lib/`](lib/)，规范位于 [`schema/`](schema/)。[`GITHUB_URL.txt`](GITHUB_URL.txt) 第一行指向本公开仓库。
+
+本地测试使用 [`examples/`](examples/) 中明确标记的合成数据，不包含正式评测案例或其答案。
+
 ## 调用
 
 ```sh
 python3 run.py --case /input/case.json --out /app/output
 ```
 
-自动推断仅是草稿。需要人工或 Agent 判断时，修改第一次运行产生的 `chart_spec.json`：
+自动推断仅是草稿。需要人工或 Agent 判断时，修改第一次运行产生的未编译 `chart_spec.json`；不要手改已编译文件中的数值或重复添加变换：
 
 ```sh
 python3 run.py --case /input/case.json --out /app/output --spec /app/work/chart_spec.json
@@ -27,13 +33,14 @@ python3 run.py --case /input/case.json --out /app/output --spec /app/work/chart_
 | `result.json` | 状态、全部 `output_contract` 根字段、产物、证据、不确定性和修改记录 |
 | `figure.svg` | 分层、带稳定元素 ID 和真实文本的可编辑矢量源文件 |
 | `figure.pdf` / `figure.png` | 从同一 SVG 导出的投稿/检查版本 |
-| `chart_spec.json` | 唯一图表中间表示，含显式变换和格式规则 |
+| `chart_spec.json` | 供 Agent 审核、修改和重新编译的未变换规范 |
+| `chart_spec.compiled.json` | 本次实际渲染的规范与变换链，内嵌不可变 `input_spec` 原始规范快照；复跑读取此文件且不重复变换 |
 | `data_map.json` | 图元与表/列/行/原值的双向映射，包含全部显示数值 |
 | `annotation_check.json` | 单位与轴、量级、图例、误差线、显著性、样本量六项 pass/fail |
 | `source_manifest.json` / `evidence.json` | 来源版本、哈希和逐项证据定位 |
 | `render_audit.json` / `verification.json` | 图元覆盖、导出有效性、字体及源一致性检查 |
 | `probe.json` | 当前运行环境实际可用的库、命令和字体 |
-| `reproduce.sh` | 使用相同 case 和规范复跑的命令 |
+| `reproduce.sh` | 使用相同 case 和已编译规范复跑，不重复执行变换 |
 
 ## 方法和边界
 

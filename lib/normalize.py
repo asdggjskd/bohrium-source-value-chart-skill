@@ -192,6 +192,10 @@ def _base_panel(config, chart_type, case_id):
 def infer_spec(case, tables, task_text):
     issues = []
     notes = []
+
+    def report_omitted(source_table, source_row, value_column, quantity="selected y"):
+        issues.append({"field": "source_data.%s.row%s.%s" % (source_table["name"], source_row["row"], value_column), "reason": "row omitted because %s is missing, non-numeric, or non-finite; no zero or categorical coordinate was substituted" % quantity, "raw_value": source_row["values"].get(value_column), "blocking": False})
+
     case_id = str(case.get("case_id") or case.get("id") or "missing_information")
     config = _chart_config(case)
     direct = case.get("panels") if isinstance(case.get("panels"), list) else config.get("panels")
@@ -253,7 +257,8 @@ def infer_spec(case, tables, task_text):
         for row in table["rows"]:
             group = quote_cell(row["values"].get(color_column))
             y = as_float(row["values"].get(value_column))
-            if y is None:
+            if y is None or not math.isfinite(y):
+                report_omitted(table, row, value_column)
                 continue
             rows_by_group.setdefault(group, []).append({"x": row["values"].get(x_column), "y": y, "source": dict(_row_source(table, row, value_column, x_column), series_column=color_column, series_raw=row["values"].get(color_column))})
         series = [{"name": name, "rows": rows} for name, rows in rows_by_group.items()]
@@ -296,6 +301,7 @@ def infer_spec(case, tables, task_text):
         issues.append({"field": "y_columns", "reason": "no usable numeric y column could be identified"})
         return {"case_id": case_id, "panels": [], "review_status": "blocked"}, issues, notes
 
+    numeric_x_required = chart_type == "scatter" or (chart_type == "line" and x_column in numeric_columns)
     grouped = OrderedDict()
     if group_column:
         for y_column in y_columns:
@@ -303,8 +309,13 @@ def infer_spec(case, tables, task_text):
             n_col = _n_column(columns, config.get("n_column"))
             sig_col = _significance_column(columns, config.get("significance_column"))
             for row in table["rows"]:
+                x_value = as_float(row["values"].get(x_column))
+                if numeric_x_required and (x_value is None or not math.isfinite(x_value)):
+                    report_omitted(table, row, x_column, "selected numeric x")
+                    continue
                 y = as_float(row["values"].get(y_column))
-                if y is None:
+                if y is None or not math.isfinite(y):
+                    report_omitted(table, row, y_column)
                     continue
                 group_name = "%s | %s" % (quote_cell(row["values"].get(group_column)), y_column) if len(y_columns) > 1 else quote_cell(row["values"].get(group_column))
                 item = {
@@ -322,10 +333,13 @@ def infer_spec(case, tables, task_text):
             sig_col = _significance_column(columns, config.get("significance_column"))
             rows = []
             for row in table["rows"]:
+                x_value = as_float(row["values"].get(x_column))
+                if numeric_x_required and (x_value is None or not math.isfinite(x_value)):
+                    report_omitted(table, row, x_column, "selected numeric x")
+                    continue
                 y = as_float(row["values"].get(y_column))
-                if y is None:
-                    if row["values"].get(y_column) not in (None, ""):
-                        notes.append("Non-numeric/missing y retained as missing at %s row %s" % (table["name"], row["row"]))
+                if y is None or not math.isfinite(y):
+                    report_omitted(table, row, y_column)
                     continue
                 item = {"x": row["values"].get(x_column), "y": y, "source": _row_source(table, row, y_column, x_column, error_col, n_col, sig_col)}
                 if error_col:
@@ -408,7 +422,13 @@ def _aggregate_rows(panel, issues):
     if statistic not in {"mean", "median"}:
         issues.append({"field": "aggregate.statistic", "reason": "unsupported aggregate statistic: %s" % statistic})
         return
-    error_type = _error_type(aggregation.get("error_type"))
+    error_request = aggregation.get("error_type") if "error_type" in aggregation else panel.get("error_type")
+    error_type = _error_type(error_request)
+    if error_type == "NONE":
+        error_type = None
+    if error_request and error_type not in {"SD", "SEM"}:
+        issues.append({"field": "aggregate.error_type", "reason": "aggregate error type %s is not supported without supplied interval bounds; use raw/source-provided CI bounds instead" % error_type, "blocking": True})
+        return
     for series in panel.get("series", []):
         groups = OrderedDict()
         for row in series.get("rows", []):
@@ -416,15 +436,22 @@ def _aggregate_rows(panel, issues):
         compiled = []
         for group_rows in groups.values():
             numeric = [(row, as_float(row.get("y"))) for row in group_rows]
-            valid = [(row, value) for row, value in numeric if value is not None]
+            for row, value in numeric:
+                if value is None or not math.isfinite(value):
+                    source = row.get("source", {})
+                    issues.append({"field": "panels.%s.%s.aggregate" % (panel.get("panel_id"), series.get("name")), "reason": "replicate excluded from aggregate because y is missing, non-numeric, or non-finite", "table": source.get("table"), "file": source.get("file"), "column": source.get("column"), "row": source.get("row"), "raw_value": row.get("y"), "blocking": False})
+            valid = [(row, value) for row, value in numeric if value is not None and math.isfinite(value)]
             if not valid:
                 continue
             values = [value for _, value in valid]
             center = statistics.mean(values) if statistic == "mean" else statistics.median(values)
             n = len(values)
             err = None
+            if error_type in {"SD", "SEM"} and n < 2:
+                issues.append({"field": "panels.%s.%s.aggregate" % (panel.get("panel_id"), series.get("name")), "reason": "sample SD/SEM is undefined for n=1 at %s; no zero error bar was invented" % group_rows[0].get("x"), "blocking": True})
+                continue
             if error_type in {"SD", "SEM"}:
-                sd = statistics.stdev(values) if n > 1 else 0.0
+                sd = statistics.stdev(values)
                 err = sd if error_type == "SD" else sd / math.sqrt(n)
             base = dict(valid[0][0])
             operands = [row.get("source", {}) for row, _ in valid]
@@ -456,8 +483,12 @@ def _box_rows(panel, issues):
             groups.setdefault(json.dumps(row.get("x"), ensure_ascii=False, sort_keys=True), []).append(row)
         compiled = []
         for group_rows in groups.values():
-            valid = [(row, as_float(row.get("y"))) for row in group_rows]
-            valid = [(row, value) for row, value in valid if value is not None]
+            box_operands = [(row, as_float(row.get("y"))) for row in group_rows]
+            for row, value in box_operands:
+                if value is None or not math.isfinite(value):
+                    source = row.get("source", {})
+                    issues.append({"field": "panels.%s.%s.box" % (panel.get("panel_id"), series.get("name")), "reason": "replicate excluded from box statistics because y is missing, non-numeric, or non-finite", "table": source.get("table"), "file": source.get("file"), "column": source.get("column"), "row": source.get("row"), "raw_value": row.get("y"), "blocking": False})
+            valid = [(row, value) for row, value in box_operands if value is not None and math.isfinite(value)]
             values = [value for _, value in valid]
             if not values:
                 continue
@@ -474,7 +505,7 @@ def _box_rows(panel, issues):
                 if value < low or value > high:
                     outliers.append({"value": value, "source": row.get("source", {})})
             base = dict(valid[0][0])
-            base.update({"box": {"q1": q1, "median": median, "q3": q3, "whisker_low": low, "whisker_high": high, "outliers": outliers}, "n": len(values), "source": _append_transformation(dict(base.get("source", {}), raw_value=[row.get("source", {}).get("raw_value") for row, _ in valid], operands=[row.get("source", {}) for row, _ in valid]), {"operation": "boxplot", "method": method, "n": len(values)})})
+            base.update({"box": {"q1": q1, "median": median, "q3": q3, "whisker_low": low, "whisker_high": high, "outliers": outliers}, "n": len(values), "source": _append_transformation(dict(base.get("source", {}), raw_value=[row.get("source", {}).get("raw_value") for row, _ in valid], operands=[row.get("source", {}) for row, _ in valid]), {"operation": "boxplot", "method": method, "n": len(values), "missing_excluded": len(box_operands) - len(valid)})})
             compiled.append(base)
         series["rows"] = compiled
     panel["box_method"] = method
@@ -615,13 +646,16 @@ def validate_sources(spec, tables, manifest=None):
             for field, raw_key, column_key in comparisons:
                 if source.get(column_key) and raw_key in source and normalized.get(field) is not None and not _same_raw(normalized.get(field), source.get(raw_key)):
                     issues.append({"field": label + "." + field, "reason": "normalized field does not match linked source cell", "blocking": True})
-            if source.get("error_column") and normalized.get("err") is not None:
-                transform = source.get("transformation") or {}
+            if source.get("error_column"):
                 expected_error = as_float(source.get("error_raw"))
-                if transform.get("operation") == "affine" and expected_error is not None:
-                    expected_error *= abs(float(transform.get("scale", 1.0)))
-                if not _same_raw(normalized.get("err"), expected_error):
-                    issues.append({"field": label + ".err", "reason": "error magnitude does not match linked source cell and declared transformation", "blocking": True})
+                if expected_error is None or not math.isfinite(expected_error) or normalized.get("err") is None:
+                    issues.append({"field": label + ".err", "reason": "selected error cell is missing, non-numeric, non-finite, or was not propagated to an error bar", "raw_value": source.get("error_raw"), "blocking": False})
+                else:
+                    transform = source.get("transformation") or {}
+                    if transform.get("operation") == "affine":
+                        expected_error *= abs(float(transform.get("scale", 1.0)))
+                    if not _same_raw(normalized.get("err"), expected_error):
+                        issues.append({"field": label + ".err", "reason": "error magnitude does not match linked source cell and declared transformation", "blocking": True})
             if source.get("series_column") and series_name is not None:
                 expected_group = str(series_name).split(" | ", 1)[0]
                 if not _same_raw(expected_group, source.get("series_raw")):
@@ -655,11 +689,19 @@ def compile_spec(raw_spec, case_id, tables, confirmed=False, manifest=None):
     for panel in spec.get("panels", []):
         if panel.get("chart_type") not in {"bar", "line", "scatter", "box", "heatmap"}:
             issues.append({"field": "panels.%s.chart_type" % panel.get("panel_id"), "reason": "unsupported chart type: %s" % panel.get("chart_type"), "blocking": True})
+        if panel.get("x_scale") not in {"linear", "log"} or panel.get("y_scale") not in {"linear", "log"}:
+            issues.append({"field": "panels.%s.scale" % panel.get("panel_id"), "reason": "scale must be linear or log", "blocking": True})
         if panel.get("chart_type") == "bar" and panel.get("y_scale") == "log":
             issues.append({"field": "panels.%s.y_scale" % panel.get("panel_id"), "reason": "log-scale bars require an explicit positive baseline model and are not inferred", "blocking": True})
+        if panel.get("x_scale") == "log" and panel.get("chart_type") not in {"line", "scatter"}:
+            issues.append({"field": "panels.%s.x_scale" % panel.get("panel_id"), "reason": "log x scale is supported only for numeric line/scatter coordinates", "blocking": True})
+        if panel.get("chart_type") == "heatmap" and panel.get("y_scale") == "log":
+            issues.append({"field": "panels.%s.y_scale" % panel.get("panel_id"), "reason": "log heatmap color mapping requires an explicit shared color model and is not inferred", "blocking": True})
         if not panel.get("series"):
             issues.append({"field": "panels.%s.series" % panel.get("panel_id"), "reason": "panel contains no series", "blocking": True})
-    _apply_transforms(spec, issues)
+    if raw_spec.get("compilation_status") != "compiled":
+        _apply_transforms(spec, issues)
+    spec["compilation_status"] = "compiled"
     for panel in spec.get("panels", []):
         for series in panel.get("series", []):
             seen = set()
@@ -671,8 +713,8 @@ def compile_spec(raw_spec, case_id, tables, confirmed=False, manifest=None):
                 value, error = as_float(row.get("y")), as_float(row.get("err"))
                 if panel.get("y_scale") == "log" and (value is not None and value <= 0 or error is not None and value is not None and value - error <= 0):
                     issues.append({"field": "panels.%s.%s.rows" % (panel.get("panel_id"), series.get("name")), "reason": "log y scale requires positive values and positive lower error bounds", "blocking": True})
-                if panel.get("x_scale") == "log" and as_float(row.get("x")) is not None and as_float(row.get("x")) <= 0:
-                    issues.append({"field": "panels.%s.%s.rows" % (panel.get("panel_id"), series.get("name")), "reason": "log x scale requires positive coordinates", "blocking": True})
+                if panel.get("x_scale") == "log" and (as_float(row.get("x")) is None or as_float(row.get("x")) <= 0):
+                    issues.append({"field": "panels.%s.%s.rows" % (panel.get("panel_id"), series.get("name")), "reason": "log x scale requires numeric positive coordinates", "blocking": True})
     source_issues, evidence = validate_sources(spec, tables, manifest=manifest)
     issues.extend(source_issues)
     return spec, issues, evidence
