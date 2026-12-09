@@ -8,6 +8,7 @@ from .normalize import validate_sources
 from .util import as_float, quote_cell, sha256_file, sha256_text
 
 CHECK_IDS = ["axis_labels_and_units", "scale_and_magnitude", "legend_series_alignment", "error_bar_semantics", "significance_annotations", "sample_size"]
+TEXT_ONLY_STYLE_ATTRIBUTES = {"font-size", "font-family", "font-weight", "font-style", "letter-spacing", "text-anchor", "fill", "stroke", "stroke-width", "opacity", "fill-opacity", "stroke-opacity"}
 
 
 def _signature(element):
@@ -73,6 +74,8 @@ def perform_svg_edit(spec, case_dir, tables):
         except ValueError:
             pass
     before = {element.attrib["id"]: element for element in root.iter() if element.attrib.get("id")}
+    original_text = {element.attrib["id"]: "".join(element.itertext()).strip() for element in root.iter() if element.tag.rsplit("}", 1)[-1] == "text" and element.attrib.get("id")}
+    source_sha256 = sha256_file(source_path)
     signatures = {id(element): _signature(element) for element in root.iter()}
     original_count = len(list(root.iter()))
     operations = edit.get("operations") or []
@@ -126,11 +129,25 @@ def perform_svg_edit(spec, case_dir, tables):
         issues.extend(source_issues)
     else:
         evidence = []
+    preserved_numeric = OrderedDict()
     for text_element in (element for element in root.iter() if element.tag.rsplit("}", 1)[-1] == "text"):
         visible_text = "".join(text_element.itertext()).strip()
         element_id = text_element.attrib.get("id")
-        if as_float(visible_text) is not None and element_id not in touched:
-            issues.append({"field": "edit.source_data_map", "reason": "untouched numeric SVG text lacks a source mapping: element %s = %s" % (element_id, visible_text), "blocking": True})
+        numeric = as_float(visible_text)
+        if numeric is None:
+            continue
+        if element_id and original_text.get(element_id) == visible_text:
+            source = {"file": source_value, "table": "source_original.svg", "row": element_id, "column": "SVG text content", "raw_value": visible_text, "sha256": source_sha256, "verification": "unchanged_source_text_exact_match"}
+            preserved_numeric[element_id] = {
+                "mark": element_id, "mark_type": "source_preserved_numeric_text", "panel": "edit",
+                "file": source_value, "table": source["table"], "column": source["column"], "row": element_id,
+                "value": numeric, "raw_value": source["raw_value"], "display_value": visible_text,
+                "source": source, "source_sha256": source_sha256,
+                "source_key": "%s|%s|%s|%s" % (source_value, source["table"], element_id, source["column"]),
+                "preserved_unchanged": True
+            }
+        elif element_id not in touched:
+            issues.append({"field": "edit.source_data_map", "reason": "numeric SVG text lacks a stable source element ID or an exact unchanged source match: element %s = %s" % (element_id, visible_text), "blocking": True})
     grouped = OrderedDict()
     for index, operation in enumerate(operations, 1):
         element_id = operation.get("element_id")
@@ -150,13 +167,25 @@ def perform_svg_edit(spec, case_dir, tables):
             "display_value": quote_cell(display), "changes": [change for change in changes if change["element_id"] == element_id],
             "source_key": "%s|%s|%s" % (source.get("table", "source_svg"), source.get("row", element_id), source.get("column", "edit"))
         })
+    for element_id, entry in preserved_numeric.items():
+        if element_id not in grouped:
+            marks.append(entry)
+        elif all(operation.get("op") == "set_attribute" and operation.get("attribute") in TEXT_ONLY_STYLE_ATTRIBUTES for _, operation in grouped[element_id]):
+            styled_sources = [operation.get("source") for _, operation in grouped[element_id] if operation.get("source")]
+            entry["changes"] = [change for change in changes if change["element_id"] == element_id]
+            if styled_sources:
+                entry["style_sources"] = styled_sources
+            marks = [existing for existing in marks if existing["mark"] != element_id]
+            marks.append(entry)
+    source_index = OrderedDict()
+    for entry in marks:
+        source_index.setdefault(entry["source_key"], []).append(entry["mark"])
     data_map = {
         "schema": "source-value-chart-data-map/v1", "case_id": spec.get("case_id"), "edit_mode": True,
-        "source_svg_sha256": sha256_file(source_path), "marks": marks, "auxiliary_marks": [], "panels": [],
-        "source_to_marks": {entry["source_key"]: [entry["mark"]] for entry in marks},
-        "mark_to_source": {entry["mark"]: entry["source_key"] for entry in marks},
-        "counts": {"primary": len(marks), "auxiliary": 0, "total_data_bearing": len(marks)},
-        "numeric_display_policy": "Edited numeric text is read from explicit operations with source operands; no pixel estimation or recalculation"
+        "source_svg_sha256": source_sha256, "marks": marks, "auxiliary_marks": [], "panels": [],
+        "source_to_marks": source_index, "mark_to_source": {entry["mark"]: [entry["source_key"]] for entry in marks},
+        "counts": {"primary": len(marks), "auxiliary": 0, "total_data_bearing": len(marks), "source_preserved_numeric_text": sum(1 for entry in marks if entry["mark_type"] == "source_preserved_numeric_text")},
+        "numeric_display_policy": "Unchanged numeric SVG text is preserved verbatim and mapped by source hash/element ID; edited numeric text requires explicit table/row/column operands; no pixel estimation or recalculation"
     }
     after_ids = [element.attrib["id"] for element in root.iter() if element.attrib.get("id")]
     unchanged_ok = all(_signature(element) == signatures[id(element)] for element in root.iter() if element.attrib.get("id") not in touched)
@@ -172,5 +201,5 @@ def perform_svg_edit(spec, case_dir, tables):
         "unexpected_data_ids": [], "text_element_count": len(_collect_text(root)),
         "status": "pass" if unchanged_ok and not issues and all(entry["mark"] in after_ids for entry in marks) else "fail"
     }
-    edit_record = {"source_svg": str(source_path), "source_sha256": sha256_file(source_path), "result_sha256": sha256_text(svg), "operation_count": len(changes), "annotation_review": _edit_annotation_report(edit)}
+    edit_record = {"source_svg": str(source_path), "source_sha256": source_sha256, "result_sha256": sha256_text(svg), "operation_count": len(changes), "preserved_numeric_text_count": sum(1 for entry in marks if entry["mark_type"] == "source_preserved_numeric_text"), "annotation_review": _edit_annotation_report(edit)}
     return svg, data_map, changes, evidence, {"render_audit": audit, "annotation": _edit_annotation_report(edit), "edit_record": edit_record}, issues

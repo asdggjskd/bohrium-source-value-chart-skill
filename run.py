@@ -171,7 +171,7 @@ def run(case_path, out_dir, spec_path=None):
             for field, report in (("render_audit", render_audit), ("annotation_check", annotation_report), ("export", export_report)):
                 if (report.get("all_pass") is False) or (field != "annotation_check" and report.get("status") != "pass"):
                     missing.append({"field": field, "reason": "post-edit validation did not pass", "blocking": False})
-            artifacts = {"editable_source": "figure.svg", "preview": "figure.png" if (out / "figure.png").is_file() else None, "pdf": "figure.pdf" if (out / "figure.pdf").is_file() else None, "exports": [name for name in ("figure.pdf", "figure.png") if (out / name).is_file()]}
+            artifacts = {"editable_source": "figure.svg", "preview": "figure.png" if (out / "figure.png").is_file() else None, "pdf": "figure.pdf" if (out / "figure.pdf").is_file() else None, "exports": [name for name in ("figure.pdf", "figure.png") if (out / name).is_file()], "source_original": "source_original.svg"}
             if not artifacts["preview"] or not artifacts["pdf"]:
                 missing.append({"field": "exports", "reason": "edited SVG lacks a valid PDF/PNG export", "blocking": False})
             failed_verifications = [record for record in verification if record.get("result") == "fail"]

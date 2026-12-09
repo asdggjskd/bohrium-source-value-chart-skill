@@ -186,6 +186,8 @@ def _known_value(key, context):
         return artifacts.get("pdf")
     if normalized in {"png", "preview", "figure_png", "rendered_preview"}:
         return artifacts.get("preview")
+    if normalized in {"source_original", "original_svg", "source_svg", "input_svg"}:
+        return artifacts.get("source_original")
     if "data_map" in normalized or normalized in {"source_mapping", "value_mapping", "data_mapping"}:
         return "data_map.json"
     if "annotation" in normalized and ("check" in normalized or "validation" in normalized):
