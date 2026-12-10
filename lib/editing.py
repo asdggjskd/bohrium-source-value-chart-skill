@@ -4,6 +4,7 @@ from collections import OrderedDict
 from pathlib import Path
 from xml.etree import ElementTree as ET
 
+from .caseio import _xml_tag
 from .normalize import validate_sources
 from .util import as_float, quote_cell, sha256_file, sha256_text
 
@@ -15,8 +16,24 @@ def _signature(element):
     return (element.tag, tuple(sorted(element.attrib.items())), element.text, element.tail, tuple(child.attrib.get("id") for child in element))
 
 
+def _visible_text(element):
+    chunks = [element.text or ""]
+    for child in element:
+        if isinstance(child.tag, str):
+            chunks.append(_visible_text(child))
+        if child.tail:
+            chunks.append(child.tail)
+    return "".join(chunks)
+
+
 def _collect_text(root):
-    return [element.text for element in root.iter() if element.tag.rsplit("}", 1)[-1] == "text" and element.text]
+    labels = []
+    for element in root.iter():
+        if _xml_tag(element) in {"text", "tspan"}:
+            visible = _visible_text(element).strip()
+            if visible:
+                labels.append(visible)
+    return labels
 
 
 def edit_labels(spec, case_dir):
@@ -74,8 +91,9 @@ def perform_svg_edit(spec, case_dir, tables):
         except ValueError:
             pass
     before = {element.attrib["id"]: element for element in root.iter() if element.attrib.get("id")}
-    original_text = {element.attrib["id"]: "".join(element.itertext()).strip() for element in root.iter() if element.tag.rsplit("}", 1)[-1] == "text" and element.attrib.get("id")}
+    original_text = {element.attrib["id"]: _visible_text(element).strip() for element in root.iter() if _xml_tag(element) == "text" and element.attrib.get("id")}
     source_sha256 = sha256_file(source_path)
+    parent_text_ids = {child.attrib["id"]: parent.attrib.get("id") for parent in root.iter() if _xml_tag(parent) == "text" for child in parent.iter() if child is not parent and _xml_tag(child) == "tspan" and child.attrib.get("id")}
     signatures = {id(element): _signature(element) for element in root.iter()}
     original_count = len(list(root.iter()))
     operations = edit.get("operations") or []
@@ -83,6 +101,7 @@ def perform_svg_edit(spec, case_dir, tables):
         issues.append({"field": "edit.operations", "reason": "at least one explicit operation is required", "blocking": True})
     changes = []
     touched = set()
+    final_text_edits = {}
     validation_rows = []
     for index, operation in enumerate(operations, 1):
         element_id = operation.get("element_id")
@@ -93,11 +112,15 @@ def perform_svg_edit(spec, case_dir, tables):
         element = matches[0]
         op = operation.get("op")
         if op == "set_text":
-            if element.tag.rsplit("}", 1)[-1] != "text":
-                issues.append({"field": "edit.operations[%d]" % index, "reason": "set_text target must be an SVG text element", "blocking": True})
+            target_tag = _xml_tag(element)
+            if target_tag not in {"text", "tspan"}:
+                issues.append({"field": "edit.operations[%d]" % index, "reason": "set_text target must be an SVG text element or a leaf tspan", "blocking": True})
                 continue
-            if any(child.tag.rsplit("}", 1)[-1] == "tspan" for child in element):
+            if target_tag == "text" and any(_xml_tag(child) == "tspan" for child in element):
                 issues.append({"field": "edit.operations[%d]" % index, "reason": "nested tspan text is not partially overwritten; target a leaf tspan explicitly or supply a non-nested text element", "blocking": True})
+                continue
+            if target_tag == "tspan" and list(element):
+                issues.append({"field": "edit.operations[%d]" % index, "reason": "set_text on tspan requires a leaf element without nested children", "blocking": True})
                 continue
             old, new = element.text or "", str(operation.get("text", ""))
             element.text = new
@@ -115,6 +138,8 @@ def perform_svg_edit(spec, case_dir, tables):
             continue
         touched.add(element_id)
         source = operation.get("source") or {}
+        if op == "set_text":
+            final_text_edits[element_id] = operation
         if source:
             if as_float(new) is not None:
                 validation_rows.append({"y": as_float(new), "source": source})
@@ -123,6 +148,7 @@ def perform_svg_edit(spec, case_dir, tables):
         elif as_float(new) is not None and attribute not in {"font-size", "stroke-width", "opacity", "fill-opacity", "stroke-opacity"}:
             issues.append({"field": "edit.operations[%d].source" % index, "reason": "scientific numeric edit requires table/column/row/raw_value source", "blocking": True})
         changes.append({"file": "figure.svg", "element_id": element_id, "attribute": attribute, "old": old, "new": new, "reason": operation.get("reason") or "explicit requested edit", "source": source})
+    numeric_text_edits = {element_id: as_float(operation.get("text")) for element_id, operation in final_text_edits.items() if operation.get("source") and as_float(operation.get("text")) is not None}
     if validation_rows:
         validation_spec = {"panels": [{"panel_id": "edit", "series": [{"name": "edit", "rows": validation_rows}]}]}
         source_issues, evidence = validate_sources(validation_spec, tables)
@@ -130,10 +156,15 @@ def perform_svg_edit(spec, case_dir, tables):
     else:
         evidence = []
     preserved_numeric = OrderedDict()
-    for text_element in (element for element in root.iter() if element.tag.rsplit("}", 1)[-1] == "text"):
-        visible_text = "".join(text_element.itertext()).strip()
+    for text_element in (element for element in root.iter() if _xml_tag(element) == "text"):
+        visible_text = _visible_text(text_element).strip()
         element_id = text_element.attrib.get("id")
         numeric = as_float(visible_text)
+        linked_values = [numeric_text_edits[child.attrib["id"]] for child in text_element.iter() if _xml_tag(child) == "tspan" and child.attrib.get("id") in numeric_text_edits]
+        if linked_values:
+            if len(linked_values) != 1 or linked_values[0] != numeric:
+                issues.append({"field": "edit.source_data_map", "reason": "numeric leaf-tspan edit must yield exactly its sourced value in the complete parent text: element %s = %s" % (element_id, visible_text), "blocking": True})
+            continue
         if numeric is None:
             continue
         if element_id and original_text.get(element_id) == visible_text:
@@ -146,24 +177,45 @@ def perform_svg_edit(spec, case_dir, tables):
                 "source_key": "%s|%s|%s|%s" % (source_value, source["table"], element_id, source["column"]),
                 "preserved_unchanged": True
             }
-        elif element_id not in touched:
-            issues.append({"field": "edit.source_data_map", "reason": "numeric SVG text lacks a stable source element ID or an exact unchanged source match: element %s = %s" % (element_id, visible_text), "blocking": True})
+        elif numeric_text_edits.get(element_id) != numeric:
+            issues.append({"field": "edit.source_data_map", "reason": "changed numeric SVG text lacks a validated text edit matching its final visible value: element %s = %s" % (element_id, visible_text), "blocking": True})
     grouped = OrderedDict()
     for index, operation in enumerate(operations, 1):
         element_id = operation.get("element_id")
         if element_id not in touched:
             continue
         grouped.setdefault(element_id, []).append((index, operation))
+    for child_id, parent_id in parent_text_ids.items():
+        if child_id not in grouped or parent_id not in preserved_numeric:
+            continue
+        if all(operation.get("op") == "set_attribute" and operation.get("attribute") in TEXT_ONLY_STYLE_ATTRIBUTES for _, operation in grouped[child_id]):
+            entry = preserved_numeric.pop(parent_id)
+            entry["mark"] = child_id
+            entry["text_container"] = parent_id
+            preserved_numeric[child_id] = entry
+    final_text_by_id = {element.attrib.get("id"): _visible_text(element).strip() for element in root.iter() if _xml_tag(element) in {"text", "tspan"} and element.attrib.get("id")}
     marks = []
     for element_id, items in grouped.items():
-        sources = [operation.get("source") for _, operation in items if operation.get("source")]
-        source = sources[0] if sources else {}
-        display = items[-1][1].get("text") if items[-1][1].get("op") == "set_text" else items[-1][1].get("value")
+        text_items = [(index, operation) for index, operation in items if operation.get("op") == "set_text"]
+        style_only = bool(items) and all(operation.get("op") == "set_attribute" and operation.get("attribute") in TEXT_ONLY_STYLE_ATTRIBUTES for _, operation in items)
+        source_items = text_items[-1:] if text_items else items
+        sources = [operation.get("source") for _, operation in source_items if operation.get("source")]
+        source = sources[-1] if sources else {}
+        if text_items:
+            display = final_text_by_id.get(element_id, items[-1][1].get("text"))
+            value = as_float(display) if as_float(display) is not None else (display if display else None)
+        elif style_only:
+            display = final_text_by_id.get(element_id, items[-1][1].get("value", ""))
+            value = None
+        else:
+            display = items[-1][1].get("value")
+            value = as_float(display) if as_float(display) is not None else display
         marks.append({
-            "mark": element_id, "mark_type": "source_preserving_svg_edit", "panel": "edit",
+            "mark": element_id, "mark_type": "source_preserving_svg_edit", "presentation_only": style_only,
+            "panel": "edit", "text_container": parent_text_ids.get(element_id),
             "table": source.get("table"), "column": source.get("column"), "row": source.get("row"),
-            "value": as_float(display) if as_float(display) is not None else display,
-            "raw_value": source.get("raw_value"), "source": source,
+            "value": value, "raw_value": None if style_only else source.get("raw_value"), "source": {} if style_only else source,
+            "style_sources": sources if style_only else [],
             "display_value": quote_cell(display), "changes": [change for change in changes if change["element_id"] == element_id],
             "source_key": "%s|%s|%s" % (source.get("table", "source_svg"), source.get("row", element_id), source.get("column", "edit"))
         })
@@ -184,7 +236,7 @@ def perform_svg_edit(spec, case_dir, tables):
         "schema": "source-value-chart-data-map/v1", "case_id": spec.get("case_id"), "edit_mode": True,
         "source_svg_sha256": source_sha256, "marks": marks, "auxiliary_marks": [], "panels": [],
         "source_to_marks": source_index, "mark_to_source": {entry["mark"]: [entry["source_key"]] for entry in marks},
-        "counts": {"primary": len(marks), "auxiliary": 0, "total_data_bearing": len(marks), "source_preserved_numeric_text": sum(1 for entry in marks if entry["mark_type"] == "source_preserved_numeric_text")},
+        "counts": {"primary": len(marks), "auxiliary": 0, "total_data_bearing": sum(1 for entry in marks if entry.get("value") is not None or entry.get("raw_value") is not None), "source_preserved_numeric_text": sum(1 for entry in marks if entry["mark_type"] == "source_preserved_numeric_text")},
         "numeric_display_policy": "Unchanged numeric SVG text is preserved verbatim and mapped by source hash/element ID; edited numeric text requires explicit table/row/column operands; no pixel estimation or recalculation"
     }
     after_ids = [element.attrib["id"] for element in root.iter() if element.attrib.get("id")]
