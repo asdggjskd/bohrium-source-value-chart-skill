@@ -10,6 +10,7 @@ from .util import as_float, quote_cell, sha256_file, sha256_text
 
 CHECK_IDS = ["axis_labels_and_units", "scale_and_magnitude", "legend_series_alignment", "error_bar_semantics", "significance_annotations", "sample_size"]
 TEXT_ONLY_STYLE_ATTRIBUTES = {"font-size", "font-family", "font-weight", "font-style", "letter-spacing", "text-anchor", "fill", "stroke", "stroke-width", "opacity", "fill-opacity", "stroke-opacity"}
+NON_RENDERED_TEXT_CHILDREN = {"title", "desc", "metadata"}
 
 
 def _signature(element):
@@ -19,7 +20,7 @@ def _signature(element):
 def _visible_text(element):
     chunks = [element.text or ""]
     for child in element:
-        if isinstance(child.tag, str):
+        if isinstance(child.tag, str) and _xml_tag(child) not in NON_RENDERED_TEXT_CHILDREN:
             chunks.append(_visible_text(child))
         if child.tail:
             chunks.append(child.tail)
@@ -116,8 +117,13 @@ def perform_svg_edit(spec, case_dir, tables):
             if target_tag not in {"text", "tspan"}:
                 issues.append({"field": "edit.operations[%d]" % index, "reason": "set_text target must be an SVG text element or a leaf tspan", "blocking": True})
                 continue
-            if target_tag == "text" and any(_xml_tag(child) == "tspan" for child in element):
-                issues.append({"field": "edit.operations[%d]" % index, "reason": "nested tspan text is not partially overwritten; target a leaf tspan explicitly or supply a non-nested text element", "blocking": True})
+            if target_tag == "text" and any(isinstance(child.tag, str) and _xml_tag(child) not in NON_RENDERED_TEXT_CHILDREN for child in element):
+                has_tspan = any(_xml_tag(child) == "tspan" for child in element)
+                reason = "nested tspan text is not partially overwritten; target a leaf tspan explicitly or supply a non-nested text element" if has_tspan else "nested rendered text is not partially overwritten; target a leaf element explicitly or supply a non-nested text element"
+                issues.append({"field": "edit.operations[%d]" % index, "reason": reason, "blocking": True})
+                continue
+            if target_tag == "text" and any(child.tail and child.tail.strip() for child in element):
+                issues.append({"field": "edit.operations[%d]" % index, "reason": "rendered tail text follows a nested SVG child; edit a childless leaf text element or supply an isolated numeric text element", "blocking": True})
                 continue
             if target_tag == "tspan" and list(element):
                 issues.append({"field": "edit.operations[%d]" % index, "reason": "set_text on tspan requires a leaf element without nested children", "blocking": True})
@@ -166,6 +172,8 @@ def perform_svg_edit(spec, case_dir, tables):
                 issues.append({"field": "edit.source_data_map", "reason": "numeric leaf-tspan edit must yield exactly its sourced value in the complete parent text: element %s = %s" % (element_id, visible_text), "blocking": True})
             continue
         if numeric is None:
+            if element_id in numeric_text_edits:
+                issues.append({"field": "edit.source_data_map", "reason": "sourced numeric text edit must yield the same value in the complete visible parent text: element %s = %s" % (element_id, visible_text), "blocking": True})
             continue
         if element_id and original_text.get(element_id) == visible_text:
             source = {"file": source_value, "table": "source_original.svg", "row": element_id, "column": "SVG text content", "raw_value": visible_text, "sha256": source_sha256, "verification": "unchanged_source_text_exact_match"}
@@ -237,7 +245,7 @@ def perform_svg_edit(spec, case_dir, tables):
         "source_svg_sha256": source_sha256, "marks": marks, "auxiliary_marks": [], "panels": [],
         "source_to_marks": source_index, "mark_to_source": {entry["mark"]: [entry["source_key"]] for entry in marks},
         "counts": {"primary": len(marks), "auxiliary": 0, "total_data_bearing": sum(1 for entry in marks if entry.get("value") is not None or entry.get("raw_value") is not None), "source_preserved_numeric_text": sum(1 for entry in marks if entry["mark_type"] == "source_preserved_numeric_text")},
-        "numeric_display_policy": "Unchanged numeric SVG text is preserved verbatim and mapped by source hash/element ID; edited numeric text requires explicit table/row/column operands; no pixel estimation or recalculation"
+        "numeric_display_policy": "Unchanged numeric SVG text is preserved verbatim and mapped by source hash/element ID; edited numeric text requires explicit table/row/column operands; no pixel estimation or recalculation; SVG title, desc and metadata are preserved but excluded from visible numeric text; sourced numeric edits must leave the complete visible parent text equal to the sourced value; non-whitespace rendered tail text blocks whole-parent text replacement"
     }
     after_ids = [element.attrib["id"] for element in root.iter() if element.attrib.get("id")]
     unchanged_ok = all(_signature(element) == signatures[id(element)] for element in root.iter() if element.attrib.get("id") not in touched)
