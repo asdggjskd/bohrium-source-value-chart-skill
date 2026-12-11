@@ -3,7 +3,7 @@ import re
 from pathlib import Path
 from xml.etree import ElementTree as ET
 
-from .caseio import contract_description, contract_keys, _xml_tag
+from .caseio import contract_description, contract_keys
 from .util import as_float, mark_file_field
 
 
@@ -132,8 +132,8 @@ def independent_svg_audit(svg_path, data_map, render_audit):
         ids = [element.attrib["id"] for element in all_elements if element.attrib.get("id")]
         expected = set(result.get("expected_data_ids", []))
         actual = expected.intersection(ids)
-        texts = [element for element in all_elements if _xml_tag(element) == "text"]
-        images = [element for element in all_elements if _xml_tag(element) == "image"]
+        texts = [element for element in all_elements if element.tag.rsplit("}", 1)[-1] == "text"]
+        images = [element for element in all_elements if element.tag.rsplit("}", 1)[-1] == "image"]
         result.update({
             "xml_parse": "pass", "actual_svg_data_ids": sorted(actual), "actual_id_count": len(actual),
             "text_element_count": len(texts), "raster_image_count": len(images),

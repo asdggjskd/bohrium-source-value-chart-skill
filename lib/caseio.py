@@ -202,7 +202,7 @@ def read_delimited(path, entry):
 
 
 def _xml_tag(element):
-    return element.tag.rsplit("}", 1)[-1] if isinstance(element.tag, str) else ""
+    return element.tag.rsplit("}", 1)[-1]
 
 
 def _column_index(reference):
