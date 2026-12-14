@@ -1,5 +1,7 @@
 import html
 import math
+import re
+import unicodedata
 
 from .util import as_float, quote_cell
 
@@ -58,6 +60,108 @@ def _long_categories(marks):
     return any(len(quote_cell(mark.get("display_x"))) > 10 for mark in marks)
 
 
+_FONT_ADVANCE_CACHE = {}
+
+
+def _font_advances(font_info):
+    """Read real horizontal advances when the optional fontTools backend is available."""
+    key = font_info.get("file")
+    if key in _FONT_ADVANCE_CACHE:
+        return _FONT_ADVANCE_CACHE[key]
+    advances = None
+    if key:
+        try:
+            from fontTools.ttLib import TTFont
+            try:
+                font = TTFont(key, fontNumber=0, lazy=True)
+            except TypeError:
+                font = TTFont(key, lazy=True)
+            units = float(font["head"].unitsPerEm)
+            advances = {codepoint: font["hmtx"].metrics[glyph][0] / units for codepoint, glyph in font.getBestCmap().items()}
+            font.close()
+        except Exception:
+            advances = None
+    _FONT_ADVANCE_CACHE[key] = advances
+    return advances
+
+
+def _text_width(value, size, font_info):
+    advances = _font_advances(font_info)
+    result = 0.0
+    for character in str(value):
+        if advances is not None:
+            result += advances.get(ord(character), 1.0) * size
+        else:
+            # Conservative layout fallback, never a source for scientific values.
+            result += size * (1.0 if unicodedata.east_asian_width(character) in {"W", "F"} else 0.72)
+    return result + (0.8 if advances is not None else 2.0)
+
+
+def _wrap_label(value, max_width, size, font_info):
+    tokens = re.findall(r"\S+\s*|\s+", str(value)) or [""]
+    lines, current = [], ""
+    for token in tokens:
+        candidate = current + token
+        if current and _text_width(candidate.rstrip(), size, font_info) > max_width:
+            lines.append(current.rstrip())
+            current = token.lstrip()
+        else:
+            current = candidate
+        while current and _text_width(current.rstrip(), size, font_info) > max_width:
+            end = len(current)
+            while end > 1 and _text_width(current[:end].rstrip(), size, font_info) > max_width:
+                end -= 1
+            lines.append(current[:end].rstrip())
+            current = current[end:].lstrip()
+    if current or not lines:
+        lines.append(current.rstrip())
+    return lines
+
+
+def _legend_layout(series, plot_left, cell_x, cell_y, panel_width, original_plot_top, multi_panel, font_size, font_info):
+    """Preserve non-overlapping legacy layouts; otherwise fit full labels in bounded rows."""
+    available_width = panel_width - 60
+    original_width = max(110, min(240, (panel_width - 50) / max(1, len(series))))
+    first_y = cell_y + (51 if multi_panel else 26)
+    original_rows = int(math.ceil(len(series) / 4.0))
+    last_y = first_y + (original_rows - 1) * 23
+    widths = [_text_width(entry.get("name"), font_size, font_info) for entry in series]
+    if max(widths, default=0) + 26 <= original_width and last_y + font_size * 0.3 < original_plot_top - 8:
+        return None
+    columns = min(4, len(series), max(1, int(available_width / (max(widths, default=0) + 30))))
+    entry_width = available_width / columns
+    entries = []
+    for row_start in range(0, len(series), columns):
+        row_entries = []
+        for index in range(row_start, min(row_start + columns, len(series))):
+            lines = _wrap_label(series[index].get("name"), entry_width - 30, font_size, font_info)
+            row_entries.append({"index": index, "lines": lines})
+        max_lines = max(len(entry["lines"]) for entry in row_entries)
+        row_y = first_y if not entries else entries[-1]["next_y"]
+        for entry in row_entries:
+            item_x = plot_left + (entry["index"] % columns) * entry_width
+            line_width = max(_text_width(line, font_size, font_info) for line in entry["lines"])
+            entry.update({
+                "x": item_x, "y": row_y,
+                "left": item_x, "right": item_x + 20 + line_width,
+                "top": row_y - font_size,
+                "bottom": row_y + (len(entry["lines"]) - 1) * (font_size + 2) + font_size * 0.3
+            })
+        next_y = row_y + max(23, max_lines * (font_size + 2) + 7)
+        row_entries[-1]["next_y"] = next_y
+        entries.extend(row_entries)
+    for entry in entries:
+        entry.pop("next_y", None)
+    plot_top = max(original_plot_top, max(entry["bottom"] for entry in entries) + 12)
+    issues = []
+    safe_right = cell_x + panel_width - 12
+    for entry in entries:
+        if entry["right"] > safe_right or entry["bottom"] >= plot_top - 6:
+            issues.append({"series_id": series[entry["index"]].get("series_id"), "bounds": entry})
+    return {"columns": columns, "entries": entries, "plot_top": plot_top, "issues": issues,
+            "measurement": "fontTools_hmtx" if _font_advances(font_info) is not None else "conservative_unicode_estimate"}
+
+
 def render_figure(spec, data_map, style, font_info):
     canvas = style["canvas"]
     font_style = style["fonts"]
@@ -94,7 +198,7 @@ def render_figure(spec, data_map, style, font_info):
         out.append(text(width / 2, 34, spec["title"], font_style.get("title_size", 22), "middle", 'font-weight="600"'))
     out.append("</g>")
     rendered_ids, tick_ids = [], []
-    panel_layouts = {}
+    panel_layouts, legend_layout_audits = {}, []
 
     for p_index, panel in enumerate(panels):
         panel_map = panel_maps[panel["panel_id"]]
@@ -115,6 +219,16 @@ def render_figure(spec, data_map, style, font_info):
         series_ids = [entry.get("series_id") for entry in series]
         series_names = {entry.get("series_id"): entry.get("name") for entry in series}
         series_colors = {entry.get("series_id"): colors[index % len(colors)] for index, entry in enumerate(series)}
+        legend_layout = None
+        if panel["chart_type"] != "heatmap":
+            legend_layout = _legend_layout(series, plot_left, cell_x, cell_y, panel_width, plot_top, len(panels) > 1, font_style.get("legend_size", 14), font_info)
+        if legend_layout is not None:
+            if legend_layout["plot_top"] - cell_y > panel_height - 240:
+                raise ValueError("Legend requires more vertical space than this panel permits; increase canvas.panel_height rather than clip scientific labels")
+            plot_top = legend_layout["plot_top"]
+            plot_bottom = plot_top + plot_height
+            panel_layouts[panel["panel_id"]] = [plot_left, plot_top, plot_right, plot_bottom]
+            legend_layout_audits.append({"panel": panel["panel_id"], "measurement": legend_layout["measurement"], "columns": legend_layout["columns"], "entries": legend_layout["entries"], "issues": legend_layout["issues"], "status": "pass" if not legend_layout["issues"] else "fail"})
         categories = panel_map.get("categories", [])
         category_index = {quote_cell(value): index for index, value in enumerate(categories)}
         chart_type = panel["chart_type"]
@@ -130,11 +244,9 @@ def render_figure(spec, data_map, style, font_info):
             index = category_index.get(quote_cell(value), 0)
             if chart_type in {"bar", "box"}:
                 slot = plot_width / max(1, len(categories))
-                if chart_type == "bar":
-                    inner = slot * 0.72
-                    s_index = series_ids.index(series_id) if series_id in series_ids else 0
-                    return plot_left + index * slot + (slot - inner) / 2 + (s_index + 0.5) * inner / max(1, len(series_ids))
-                return plot_left + (index + 0.5) * slot
+                inner = slot * 0.72
+                s_index = series_ids.index(series_id) if series_id in series_ids else 0
+                return plot_left + index * slot + (slot - inner) / 2 + (s_index + 0.5) * inner / max(1, len(series_ids))
             if chart_type == "heatmap":
                 return plot_left + (index + 0.5) * plot_width / max(1, len(categories))
             return plot_left + (index + 0.5) * plot_width / max(1, len(categories))
@@ -205,6 +317,9 @@ def render_figure(spec, data_map, style, font_info):
             if chart_type == "bar":
                 slot = plot_width / max(1, len(categories))
                 bar_width = slot * 0.72 / max(1, len(series)) * 0.88
+            elif chart_type == "box" and len(series) > 1:
+                slot = plot_width / max(1, len(categories))
+                bar_width = min(55.0, slot * 0.72 / len(series) * 0.88)
             else:
                 bar_width = min(55.0, plot_width / max(1, len(categories)) * 0.45)
             for mark in own_marks:
@@ -225,7 +340,14 @@ def render_figure(spec, data_map, style, font_info):
                 elif chart_type in {"line", "scatter"}:
                     out.append('<circle cx="%.2f" cy="%.2f" r="4.2" fill="%s" stroke="#FFFFFF" stroke-width="0.8"/>' % (x, y, color))
                     if panel.get("show_values"):
-                        out.append(text(x + 7, y - 7, mark["display_value"], font_style.get("value_size", 11), "start"))
+                        value_size = font_style.get("value_size", 11)
+                        value_width = _text_width(mark["display_value"], value_size, font_info)
+                        label_x, anchor = x + 7, "start"
+                        if label_x + value_width > plot_right - 2:
+                            label_x, anchor = x - 7, "end"
+                        if (anchor == "end" and label_x - value_width < plot_left + 2) or (anchor == "start" and label_x + value_width > plot_right - 2):
+                            raise ValueError("A complete data label cannot fit the plotting area; increase panel width or disable optional data labels rather than clip a numeric value")
+                        out.append(text(label_x, y - 7, mark["display_value"], value_size, anchor))
                 elif chart_type == "box" and isinstance(mark.get("box"), dict):
                     box = mark["box"]
                     q1_y, q3_y = y_pos(box["q1"]), y_pos(box["q3"])
@@ -296,7 +418,7 @@ def render_figure(spec, data_map, style, font_info):
             colorbar_label_x = bar_x + bar_width + 58
             colorbar_label_y = (plot_top + plot_bottom) / 2
             out.append(text(colorbar_label_x, colorbar_label_y, panel.get("color_label") or panel.get("y_label"), font_style.get("value_size", 11), "middle", 'transform="rotate(-90 %.2f %.2f)"' % (colorbar_label_x, colorbar_label_y)))
-        else:
+        elif legend_layout is None:
             legend_width = panel_width - 50
             entry_width = max(110, min(240, legend_width / max(1, len(series))))
             for index, entry in enumerate(series):
@@ -306,6 +428,17 @@ def render_figure(spec, data_map, style, font_info):
                 out.append('<g id="legend-%s-%s"><rect x="%.2f" y="%.2f" width="14" height="10" fill="%s" fill-opacity="0.88"/>' % (esc(panel["panel_id"]), esc(entry.get("series_id")), item_x, item_y - 10, color))
                 out.append(text(item_x + 20, item_y, entry.get("name"), font_style.get("legend_size", 14), "start"))
                 out.append('</g>')
+        else:
+            legend_size = font_style.get("legend_size", 14)
+            for item in legend_layout["entries"]:
+                entry = series[item["index"]]
+                color = series_colors.get(entry.get("series_id"), colors[item["index"] % len(colors)])
+                item_x, item_y = item["x"], item["y"]
+                out.append('<g id="legend-%s-%s"><rect x="%.2f" y="%.2f" width="14" height="10" fill="%s" fill-opacity="0.88"/>' % (esc(panel["panel_id"]), esc(entry.get("series_id")), item_x, item_y - 10, color))
+                out.append('<text x="%.2f" y="%.2f" font-size="%s" text-anchor="start" data-full-label="%s">' % (item_x + 20, item_y, legend_size, esc(entry.get("name"))))
+                for line_index, line in enumerate(item["lines"]):
+                    out.append('<tspan x="%.2f" y="%.2f">%s</tspan>' % (item_x + 20, item_y + line_index * (legend_size + 2), esc(line)))
+                out.append('</text></g>')
         out.append('</g>')
         note_parts = list(panel_map.get("annotation_notes", []))
         out.append('<g id="%s-annotation-notes">' % esc(panel["panel_id"]))
@@ -327,5 +460,7 @@ def render_figure(spec, data_map, style, font_info):
         "duplicate_rendered_ids": sorted({item for item in rendered_ids if rendered_ids.count(item) > 1}),
         "rendered_count": len(rendered_ids), "expected_count": len(expected_ids),
         "tick_ids": tick_ids, "layout": panel_layouts,
-        "status": "pass" if set(expected_ids) == set(rendered_ids) and len(rendered_ids) == len(set(rendered_ids)) else "fail"
+        "legend_layouts": legend_layout_audits,
+        "layout_issues": [dict(issue, panel=report["panel"]) for report in legend_layout_audits for issue in report["issues"]],
+        "status": "pass" if set(expected_ids) == set(rendered_ids) and len(rendered_ids) == len(set(rendered_ids)) and all(report["status"] == "pass" for report in legend_layout_audits) else "fail"
     }

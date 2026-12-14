@@ -27,6 +27,8 @@
           "y_scale": {"enum": ["linear", "log"]},
           "number_format": {"type": "string"},
           "show_values": {"type": "boolean"},
+          "series_column": {"type": ["string", "null"]},
+          "group_by": {"type": ["string", "null"]},
           "error_type": {"enum": ["SD", "SEM", "CI95", "CI90", "CI99", "none"]},
           "significance_meaning": {"type": "string"},
           "series": {
@@ -60,6 +62,11 @@
                           "row": {"type": "integer", "minimum": 1}, "raw_value": {},
                           "file": {"type": "string"}, "x_column": {"type": "string"},
                           "error_column": {"type": "string"}, "n_column": {"type": "string"},
+                          "series_column": {"type": "string"}, "series_raw": {},
+                          "x_raw": {}, "error_raw": {}, "n_raw": {}, "significance_raw": {},
+                          "significance_column": {"type": "string"},
+                          "transformation": {"type": "object"},
+                          "transformation_chain": {"type": "array"},
                           "operands": {"type": "array"}
                         }
                       }
