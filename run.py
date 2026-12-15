@@ -283,8 +283,11 @@ def run(case_path, out_dir, spec_path=None):
                 missing.append({"field": report_name, "reason": "reported status is not pass; see associated JSON", "blocking": False})
         if not annotation_report.get("all_pass"):
             missing.append({"field": "annotation_check", "reason": "one or more of the six required checks failed", "blocking": False})
-        if render_audit.get("layout_warnings"):
-            missing.append({"field": "layout", "reason": "one or more measured layout warnings require visual review; data-mark mapping status is reported separately", "blocking": False, "warnings": render_audit["layout_warnings"]})
+        layout_advisories = render_audit.get("layout_advisories", [])
+        layout_action_required = render_audit.get("layout_action_required", render_audit.get("layout_warnings", []))
+        result["layout_advisories"] = layout_advisories
+        if layout_action_required:
+            missing.append({"field": "layout", "reason": "one or more measured layout issues remain unresolved; data-mark mapping status is reported separately", "blocking": False, "warnings": layout_action_required, "advisory_count": len(layout_advisories)})
         if result["parse"]["status"] != "ok":
             missing.append({"field": "parse", "reason": "one or more supplied inputs could not be parsed fully", "blocking": False})
         if export_report.get("pdf", {}).get("fonts_embedded") == "fail":

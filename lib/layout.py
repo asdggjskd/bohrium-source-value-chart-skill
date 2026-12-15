@@ -488,9 +488,17 @@ def _build_panel(measurer, panel, panel_map, p_index, columns, cell_x, cell_y,
                              if panel.get("show_values")] +
                             [measurer.width(mark.get("significance"), legend_size) for mark in own
                              if mark.get("significance")] or [0.0])
-                column_widths.append(min(_MAX_EXTENT, width + 9.0))
+                # Ordinary markers retain their measured width.  Paragraph-length
+                # source annotations wrap/shrink inside a bounded cell instead of
+                # forcing an extreme whole-figure aspect ratio.
+                column_widths.append(min(_MAX_EXTENT, min(240.0, width + 9.0)))
             if column_widths:
-                desired_plot_width = max(desired_plot_width, sum(column_widths))
+                # Bound total automatic growth as well as each individual request.
+                # Explicit larger base panels remain legal; long mandatory text that
+                # cannot fit is reported by the cell renderer instead of expanding
+                # without limit here.
+                growth_limit = max(base_plot_width, 2400.0)
+                desired_plot_width = max(desired_plot_width, min(growth_limit, sum(column_widths)))
         row_heights = []
         for index, entry in enumerate(series):
             own = [mark for mark in panel.get("_marks", []) if mark.get("series_id") == entry.get("series_id")]
@@ -827,7 +835,7 @@ def measure_figure(spec, data_map, style, font_info):
                     old = reductions.get(panel_id, layout["plot_height"])
                     reductions[panel_id] = max(50.0, old - excess - 1)
                     changed = True
-                    warn("fixed_canvas_plot_reduced", "Plot height was reduced to retain wrapped labels inside the declared canvas.", panel_id)
+                    warn("fixed_canvas_plot_reduced", "Plot height was reduced to retain wrapped labels inside the declared canvas.", panel_id, severity="advisory")
         if not changed:
             break
         built = build_all()

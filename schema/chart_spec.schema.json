@@ -33,6 +33,14 @@
         "error_column": {"type": "string"},
         "error_raw": {},
         "error_sharing": {"enum": ["explicit", "explicit_shared", "inferred_paired", "inferred_generic"]},
+        "suppressed_error": {
+          "type": "object",
+          "properties": {
+            "column": {"type": "string"},
+            "raw_value": {},
+            "reason": {"type": "string"}
+          }
+        },
         "n_column": {"type": "string"},
         "n_raw": {},
         "significance_column": {"type": "string"},
@@ -123,6 +131,7 @@
           "y_scale": {"enum": ["linear", "log"]},
           "number_format": {"type": "string"},
           "show_values": {"type": "boolean"},
+          "values_required": {"type": "boolean", "description": "Derived policy retained for reproduction; true makes unresolved label suppression action-required."},
           "error_type": {"enum": ["SD", "SEM", "CI95", "CI90", "CI99", "NONE", "none", null]},
           "significance_meaning": {"type": ["string", "null"]},
           "significance_source": {"type": "string"},
@@ -169,7 +178,7 @@
                       "x": {},
                       "y": {"type": ["number", "null"]},
                       "err": {"type": ["number", "null"]},
-                      "n": {"type": ["integer", "null"], "minimum": 1},
+                      "n": {"type": ["integer", "null"], "minimum": 1, "maximum": 9223372036854775807},
                       "significance": {"type": ["string", "null"]},
                       "box": {
                         "type": "object",

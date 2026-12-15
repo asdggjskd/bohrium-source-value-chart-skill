@@ -302,9 +302,12 @@ def perform_svg_edit(spec, case_dir, tables):
         source = operation.get("source") or {}
         if op == "set_text" and source:
             if as_float(new) is not None:
-                validation_rows.append({"y": as_float(new), "source": source})
+                validation_row = {"y": as_float(new), "source": source}
             else:
-                validation_rows.append({"y": 0, "source": dict(source, transformation={"operation": "non_numeric_label_edit"})})
+                validation_row = {"y": 0, "source": dict(source, transformation={"operation": "non_numeric_label_edit"})}
+            if "x_raw" in source:
+                validation_row["x"] = source["x_raw"]
+            validation_rows.append(validation_row)
         elif op == "set_text" and as_float(new) is not None:
             issues.append({"field": "edit.operations[%d].source" % index, "reason": "scientific numeric edit requires table/column/row/raw_value source", "blocking": True})
         changes.append({"file": "figure.svg", "element_id": element_id, "attribute": attribute, "old": old, "new": new, "reason": operation.get("reason") or "explicit requested edit", "source": source})

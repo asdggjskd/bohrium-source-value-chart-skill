@@ -410,17 +410,30 @@ def embedded_tables(case_path, case):
 
 
 def _json_tables(path, entry, notes):
-    """Read data JSON only; never reinterpret a separate case envelope as rows."""
+    """Read data JSON using table structure before envelope-like key names."""
     value = read_json(path)
-    envelope_keys = {"case_id", "output_contract", "contract", "contracts", "chart", "chart_spec", "plot", "figure", "panels", "edit"}
-    direct_table = isinstance(value, dict) and isinstance(value.get("rows") or value.get("data"), list)
-    if isinstance(value, dict) and (envelope_keys.intersection(value) or ("id" in value and not direct_table)):
-        notes.append("Skipped separate case envelope during table discovery: %s" % entry["name"])
-        return []
+
+    def table_payload(item):
+        return isinstance(item, dict) and isinstance(item.get("rows") or item.get("data"), list)
+
+    direct_table = table_payload(value)
     if direct_table:
         table_value = dict(value)
         table_value.setdefault("name", entry["name"])
         return embedded_tables(path, {"tables": [table_value]})
+    strong_envelope_keys = {"case_id", "output_contract", "contract", "contracts", "chart_spec", "panels", "edit"}
+    if isinstance(value, dict):
+        strong_envelope = any(key in value and not table_payload(value[key]) for key in strong_envelope_keys)
+        id_envelope = "id" in value and not table_payload(value.get("id"))
+        if strong_envelope or id_envelope:
+            notes.append("Skipped separate case envelope during table discovery: %s" % entry["name"])
+            return []
+    if isinstance(value, dict):
+        # Names such as "figure" are legitimate table names.  They indicate an
+        # envelope only when their value is a non-tabular chart configuration.
+        if any(key in value and not table_payload(value[key]) for key in ("chart", "plot", "figure")):
+            notes.append("Skipped separate case envelope during table discovery: %s" % entry["name"])
+            return []
     if isinstance(value, list):
         if _record_columns(value):
             return embedded_tables(path, {"tables": [{"name": entry["name"], "data": value}]})

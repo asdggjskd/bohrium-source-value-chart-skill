@@ -101,12 +101,56 @@ def _intersection_area(left, right):
     return width * height
 
 
+def _segment_rect_overlap(bounds, reservation):
+    """Liang-Barsky clipping: approximate text/stroke collision by clipped length."""
+    x1, y1, x2, y2 = reservation["segment"]
+    padding = max(0.0, float(reservation.get("padding", 1.0)))
+    left, right = bounds["left"] - padding, bounds["right"] + padding
+    top, bottom = bounds["top"] - padding, bounds["bottom"] + padding
+    dx, dy = x2 - x1, y2 - y1
+    enter, leave = 0.0, 1.0
+    for direction, distance in ((-dx, x1 - left), (dx, right - x1),
+                                (-dy, y1 - top), (dy, bottom - y1)):
+        if abs(direction) <= 1e-12:
+            if distance < 0:
+                return 0.0
+            continue
+        ratio = distance / direction
+        if direction < 0:
+            enter = max(enter, ratio)
+        else:
+            leave = min(leave, ratio)
+        if enter > leave:
+            return 0.0
+    clipped_length = math.hypot(dx, dy) * max(0.0, leave - enter)
+    return clipped_length * max(1.0, 2.0 * padding)
+
+
+def _reservation_overlap(bounds, reservation):
+    if "segment" in reservation:
+        return _segment_rect_overlap(bounds, reservation)
+    return _intersection_area(bounds, reservation)
+
+
 def _outside_area(bounds, allowed):
     width = bounds["right"] - bounds["left"]
     height = bounds["bottom"] - bounds["top"]
     inside_width = max(0.0, min(bounds["right"], allowed["right"]) - max(bounds["left"], allowed["left"]))
     inside_height = max(0.0, min(bounds["bottom"], allowed["bottom"]) - max(bounds["top"], allowed["top"]))
     return max(0.0, width * height - inside_width * inside_height)
+
+
+def _position_bounds(left, top, right, bottom, padding=0.0):
+    return {"left": left - padding, "top": top - padding,
+            "right": right + padding, "bottom": bottom + padding}
+
+
+def _inflated(bounds, padding=1.2):
+    return _position_bounds(bounds["left"], bounds["top"], bounds["right"], bounds["bottom"], padding)
+
+
+def _reserve_annotation(reserved, block):
+    reserved.append(_inflated(block["bounds"]))
 
 
 def _candidate(measurer, value, lines, size, x, y, anchor="middle"):
@@ -119,9 +163,9 @@ def _choose_candidate(measurer, value, lines, size, candidates, allowed, reserve
     scored = []
     for order, (x, y, anchor) in enumerate(candidates):
         block = _candidate(measurer, value, lines, size, x, y, anchor)
-        bounds = block["bounds"]
+        bounds = _inflated(block["bounds"])
         outside = _outside_area(bounds, allowed)
-        overlap = sum(_intersection_area(bounds, other) for other in reserved)
+        overlap = sum(_reservation_overlap(bounds, other) for other in reserved)
         score = outside * 1000 + overlap * 20 + order * 0.01
         scored.append((score, block))
         if outside <= 0.01 and overlap <= 0.01:
@@ -436,22 +480,62 @@ def render_figure(spec, data_map, style, font_info):
         out.append('</g>')
 
         out.append('<g id="%s-annotations">' % esc(panel_id))
-        reserved = [caption_bounds, layout["x_axis"]["bounds"]]
+        reserved = [caption_bounds, layout["x_axis"]["bounds"], layout["y_axis"]["bounds"]]
         if plan.get("root_title"):
             reserved.append(plan["root_title"]["bounds"])
         if layout.get("title"):
             reserved.append(layout["title"]["bounds"])
         reserved.extend(item["bounds"] for item in layout["legend"]["entries"])
         reserved.extend(item["text"]["bounds"] for item in layout["x_ticks"]["entries"])
+        reserved.extend(item["text"]["bounds"] for item in layout["y_ticks"])
         reserved.extend(block["bounds"] for block in layout["notes"])
+        if chart_type == "heatmap":
+            reserved.extend(block["bounds"] for block in layout["heat_rows"])
+            reserved.append(layout["heat_colorbar"]["bounds"])
+        # A label may use canvas space around its own panel, but must not enter
+        # another panel's measured content region.
+        reserved.extend(other["content_bounds"] for other_id, other in layout_by_id.items() if other_id != panel_id)
+        # Text-only reservations are insufficient: labels must also avoid the
+        # actual scientific marks and error/outlier geometry below them.
+        for record in annotation_records.values():
+            x, y, half_width = record["x"], record["y"], record["bar_width"] / 2.0
+            if chart_type == "bar":
+                baseline = y_pos(0)
+                if baseline is None:
+                    baseline = plot_bottom
+                reserved.append(_position_bounds(x - half_width, min(y, baseline), x + half_width, max(y, baseline), 2.0))
+            elif chart_type in {"line", "scatter"}:
+                reserved.append(_position_bounds(x - 5.2, y - 5.2, x + 5.2, y + 5.2, 1.2))
+                if "error_top" in record or "error_bottom" in record:
+                    reserved.append(_position_bounds(x - 5.0, record.get("error_top", y), x + 5.0, record.get("error_bottom", y), 1.5))
+            elif chart_type == "box" and "box_top" in record:
+                top = min(record["box_top"], record.get("outlier_top", record["box_top"]))
+                bottom = max(record["box_bottom"], record.get("outlier_bottom", record["box_bottom"]))
+                reserved.append(_position_bounds(x - half_width, top, x + half_width, bottom, 2.0))
+        if chart_type == "line":
+            for segment in (item for item in panel_aux if item["mark_type"] == "line_segment"):
+                parents = segment.get("parents") or []
+                if len(parents) != 2:
+                    continue
+                left_mark, right_mark = mark_lookup.get(parents[0]), mark_lookup.get(parents[1])
+                if not left_mark or not right_mark:
+                    continue
+                x1 = x_pos(left_mark["x"], left_mark["series_id"])
+                x2 = x_pos(right_mark["x"], right_mark["series_id"])
+                y1, y2 = y_pos(left_mark["y"]), y_pos(right_mark["y"])
+                if None not in (x1, x2, y1, y2):
+                    reserved.append({"segment": (x1, y1, x2, y2),
+                                     "padding": style["lines"].get("mark_width", 2.0) / 2.0 + 1.2})
         canvas_allowed = {"left": 3.0, "top": 3.0, "right": width - 3.0, "bottom": height - 3.0}
         plot_allowed = {"left": plot_left + 2, "top": plot_top + 2,
                         "right": plot_right - 2, "bottom": plot_bottom - 2}
 
         def emit_optional_warning(mark, kind="value"):
-            warn("optional_label_suppressed",
-                 "Optional %s label had no non-overlapping candidate; the full value remains in data-value/title/data_map." % kind,
-                 panel_id, mark=mark["mark"], value=mark.get("display_value"))
+            required = bool(panel.get("values_required"))
+            warn("required_label_suppressed" if required else "optional_label_suppressed",
+                 "%s %s label had no non-overlapping candidate; the full value remains in data-value/title/data_map." % ("Required" if required else "Optional", kind),
+                 panel_id, mark=mark["mark"], value=mark.get("display_value"),
+                 severity="action_required" if required else "advisory")
 
         for s_index, entry in enumerate(series):
             series_id = entry.get("series_id")
@@ -479,7 +563,7 @@ def render_figure(spec, data_map, style, font_info):
                             emit_optional_warning(mark)
                         else:
                             out.append(block_text(value_block, 'data-value="%s"' % esc(mark.get("display_value")), halo=True))
-                            reserved.append(value_block["bounds"])
+                            _reserve_annotation(reserved, value_block)
                     if significance:
                         if positive:
                             edge = value_block["bounds"]["top"] if value_block else extreme - 4
@@ -494,7 +578,7 @@ def render_figure(spec, data_map, style, font_info):
                                                          mandatory=True)
                         if block:
                             out.append(block_text(block, 'data-significance="%s"' % esc(significance), halo=True))
-                            reserved.append(block["bounds"])
+                            _reserve_annotation(reserved, block)
                             if not clear:
                                 warn("annotation_overlap", "Mandatory significance was placed at its least-overlapping measured candidate.",
                                      panel_id, mark=mark["mark"])
@@ -511,7 +595,7 @@ def render_figure(spec, data_map, style, font_info):
                                                          mandatory=True)
                         if block:
                             out.append(block_text(block, 'data-significance="%s"' % esc(significance), halo=True))
-                            reserved.append(block["bounds"])
+                            _reserve_annotation(reserved, block)
                             if not clear:
                                 warn("annotation_overlap", "Box significance could not avoid all existing annotation rectangles.",
                                      panel_id, mark=mark["mark"])
@@ -541,13 +625,12 @@ def render_figure(spec, data_map, style, font_info):
                             block, clear = _choose_candidate(measurer, significance, [quote_cell(significance)],
                                                              significance_size, candidates, canvas_allowed, reserved,
                                                              mandatory=True)
-                            clear = False
                         if block:
                             if not clear:
                                 warn("annotation_overlap", "A mandatory point significance used its least-overlapping measured candidate.",
                                      panel_id, mark=mark["mark"])
                             out.append(block_text(block, 'data-value="%s"' % esc(mark.get("display_value")), halo=True))
-                            reserved.append(block["bounds"])
+                            _reserve_annotation(reserved, block)
                 elif chart_type == "heatmap":
                     cell = record.get("cell")
                     if not cell:
@@ -563,10 +646,10 @@ def render_figure(spec, data_map, style, font_info):
                             warn("mandatory_cell_annotation_overflow",
                                  "Significance text exceeds its actual heatmap cell in the declared canvas; full text is preserved.",
                                  panel_id, mark=mark["mark"], bounds=significance_block["bounds"])
-                        elif significance_uses_cell or significance_block["size"] < significance_size:
+                        elif significance_uses_cell or significance_block["size"] < significance_size or len(significance_block.get("lines", [])) > 1:
                             warn("cell_annotation_shrunk",
                                  "Significance was wrapped/shrunk inside its actual cell; an optional value may be suppressed.",
-                                 panel_id, mark=mark["mark"])
+                                 panel_id, mark=mark["mark"], severity="advisory")
                         out.append(block_text(significance_block, 'data-significance="%s"' % esc(significance), halo=True))
                     if panel.get("show_values") and not significance_uses_cell:
                         value_block = _candidate(measurer, mark.get("display_value"),
@@ -606,6 +689,8 @@ def render_figure(spec, data_map, style, font_info):
     mapping_status = "pass" if set(expected_ids) == set(rendered_ids) and len(rendered_ids) == len(set(rendered_ids)) else "fail"
     requested = plan["requested_canvas"]
     effective = plan["effective_canvas"]
+    layout_advisories = [item for item in layout_warnings if item.get("severity") == "advisory"]
+    layout_action_required = [item for item in layout_warnings if item.get("severity") != "advisory"]
     return svg, {
         "width_px": width, "height_px": height, "viewBox": "0 0 %d %d" % (width, height),
         "requested_width_px": plan["requested_width"], "requested_height_px": plan["requested_height"],
@@ -619,6 +704,9 @@ def render_figure(spec, data_map, style, font_info):
         "legend_layout": {entry["panel"]: entry for entry in legend_audits},
         "legend_layouts": legend_audits, "text_measurement": plan["text_measurement"],
         "layout_warnings": layout_warnings,
+        "layout_advisories": layout_advisories,
+        "layout_action_required": layout_action_required,
+        "layout_advisory_count": len(layout_advisories),
         "layout_status": "pass" if not layout_warnings else "warning",
         "layout_issues": list(layout_warnings),
         # Scientific/data mapping status is deliberately independent of estimates and

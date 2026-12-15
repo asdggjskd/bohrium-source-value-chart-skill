@@ -166,6 +166,9 @@ def build_data_map(spec, manifest=None):
                     if mapped_x is None or not math.isfinite(mapped_x):
                         issues.append({"field": "panels.%s.%s.rows[%d].x" % (panel_id, series.get("name"), r_index), "reason": "numeric x is missing or invalid; row omitted instead of converting panel to categorical coordinates", "blocking": False})
                         continue
+                elif row.get("x") is None or (isinstance(row.get("x"), str) and not row.get("x").strip()):
+                    issues.append({"field": "panels.%s.%s.rows[%d].x" % (panel_id, series.get("name"), r_index), "reason": "categorical x is missing; row omitted instead of drawing an empty category", "blocking": False})
+                    continue
                 source = row.get("source", {})
                 mark_id = "%s-%s-%s-%d" % (safe_id(panel_id), safe_id(series["series_id"]), {"bar": "bar", "line": "point", "scatter": "point", "box": "box", "heatmap": "cell"}.get(chart_type, "mark"), r_index)
                 mapped_y = as_float(row.get("y"))
