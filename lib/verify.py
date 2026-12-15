@@ -7,6 +7,26 @@ from .caseio import contract_description, contract_keys
 from .util import as_float, mark_file_field
 
 
+SUPPORTED_ERROR_TYPES = {"SD", "SEM", "CI95", "CI90", "CI99"}
+
+
+def _unit_set(label, unit, pattern):
+    values = set(pattern.findall(str(label or "")))
+    if unit not in (None, ""):
+        values.add(str(unit))
+    return values
+
+
+def _value_matches_type(value, type_name):
+    return {
+        "string": isinstance(value, str), "array": isinstance(value, list),
+        "object": isinstance(value, dict), "boolean": isinstance(value, bool),
+        "number": isinstance(value, (int, float)) and not isinstance(value, bool),
+        "integer": isinstance(value, int) and not isinstance(value, bool),
+        "null": value is None, None: True
+    }.get(type_name, True)
+
+
 def annotation_checks(spec, data_map, svg_text):
     checks = []
 
@@ -24,24 +44,34 @@ def annotation_checks(spec, data_map, svg_text):
         own_marks = [mark for mark in data_map.get("marks", []) if mark.get("panel") == panel.get("panel_id")]
         y_source_units = set()
         x_source_units = set()
-        transformed = False
+        affine_steps = []
         for mark in own_marks:
             source = mark.get("source", {})
             y_source_units.update(unit_pattern.findall(str(source.get("column") or "")))
             x_source_units.update(unit_pattern.findall(str(source.get("x_column") or "")))
             chain = source.get("transformation_chain") or ([source.get("transformation")] if source.get("transformation") else [])
-            transformed = transformed or any(isinstance(item, dict) and item.get("operation") == "affine" for item in chain)
-        y_display = str(panel.get("color_label") or "") if panel.get("chart_type") == "heatmap" else str(panel.get("y_label") or "") + " " + str(panel.get("y_unit") or "")
-        y_display_units = set(unit_pattern.findall(y_display))
-        if panel.get("chart_type") == "heatmap" and panel.get("color_unit"):
-            y_display_units.add(str(panel["color_unit"]))
-        x_display_units = set(unit_pattern.findall(str(panel.get("x_label") or "") + " " + str(panel.get("x_unit") or "")))
-        if y_source_units and ((transformed and not y_display_units) or (not transformed and y_display_units != y_source_units)):
-            unit_errors.append("%s value units source=%s display=%s" % (panel.get("panel_id"), sorted(y_source_units), sorted(y_display_units)))
+            affine_steps.extend(item for item in chain if isinstance(item, dict) and item.get("operation") == "affine")
+        if panel.get("chart_type") == "heatmap":
+            y_display_units = _unit_set(panel.get("color_label"), panel.get("color_unit"), unit_pattern)
+        else:
+            y_display_units = _unit_set(panel.get("y_label"), panel.get("y_unit"), unit_pattern)
+        x_display_units = _unit_set(panel.get("x_label"), panel.get("x_unit"), unit_pattern)
+        if y_source_units:
+            if not affine_steps and y_display_units != y_source_units:
+                unit_errors.append("%s value units source=%s display=%s" % (panel.get("panel_id"), sorted(y_source_units), sorted(y_display_units)))
+            elif affine_steps and not y_display_units:
+                unit_errors.append("%s affine value output unit is not declared" % panel.get("panel_id"))
+        for step in affine_steps:
+            input_unit = step.get("input_unit", step.get("source_unit"))
+            output_unit = step.get("output_unit", step.get("target_unit"))
+            if input_unit not in (None, "") and y_source_units and {str(input_unit)} != y_source_units:
+                unit_errors.append("%s affine input unit %s differs from source %s" % (panel.get("panel_id"), input_unit, sorted(y_source_units)))
+            if output_unit not in (None, "") and {str(output_unit)} != y_display_units:
+                unit_errors.append("%s affine output unit %s differs from display %s" % (panel.get("panel_id"), output_unit, sorted(y_display_units)))
         if x_source_units and x_display_units != x_source_units:
             unit_errors.append("%s x units source=%s display=%s" % (panel.get("panel_id"), sorted(x_source_units), sorted(x_display_units)))
     add("axis_labels_and_units", "Axis labels and units/quantity magnitude are explicit or faithfully absent from source", not missing_axis and not unit_errors,
-        "All panel axes and color scales retain source/task labels and units; affine unit changes are explicit" if not missing_axis and not unit_errors else ("; ".join(unit_errors + (["Missing axis labels: " + ", ".join(missing_axis)] if missing_axis else []))),
+        "All panel axes and color scales retain source/task labels and units; affine unit declarations agree with display units" if not missing_axis and not unit_errors else ("; ".join(unit_errors + (["Missing axis labels: " + ", ".join(missing_axis)] if missing_axis else []))),
         evidence=[{"panel": panel.get("panel_id"), "x_label": panel.get("x_label"), "y_label": panel.get("y_label"), "x_unit": panel.get("x_unit"), "y_unit": panel.get("y_unit")} for panel in spec.get("panels", [])])
 
     scale_errors = []
@@ -89,8 +119,8 @@ def annotation_checks(spec, data_map, svg_text):
     error_marks = [entry for entry in data_map.get("auxiliary_marks", []) if entry.get("mark_type") == "error_bar"]
     error_errors = []
     if error_marks:
-        if any(not mark.get("error_type") for mark in error_marks):
-            error_errors.append("one or more error marks has no explicit SD/SEM/CI meaning")
+        if any(str(mark.get("error_type") or "").upper() not in SUPPORTED_ERROR_TYPES for mark in error_marks):
+            error_errors.append("one or more error marks has no supported explicit SD/SEM/CI90/CI95/CI99 meaning")
         if any(mark.get("value") is None or mark.get("value") < 0 for mark in error_marks):
             error_errors.append("negative or missing error magnitude")
     add("error_bar_semantics", "Error bars are present only from source/explicit aggregation and labelled SD/SEM/CI", not error_errors,
@@ -116,7 +146,7 @@ def annotation_checks(spec, data_map, svg_text):
         required = panel.get("chart_type") == "box" or bool(panel.get("aggregate")) or any(entry.get("err") is not None for entry in own)
         if required:
             n_applicable = True
-            missing = [entry["mark"] for entry in own if not isinstance(entry.get("n"), int) or entry.get("n") <= 0]
+            missing = [entry["mark"] for entry in own if type(entry.get("n")) is not int or entry.get("n") <= 0]
             if missing:
                 n_errors.extend(missing)
     add("sample_size", "Sample size is explicit, replicate-derived where requested, and consistent between figure and map", not n_errors,
@@ -124,25 +154,39 @@ def annotation_checks(spec, data_map, svg_text):
     return {"schema": "source-value-chart-annotation-check/v1", "checks": checks, "all_pass": all(item["result"] == "pass" for item in checks)}
 
 
-def independent_svg_audit(svg_path, data_map, render_audit):
+def independent_svg_audit(svg_path, data_map, render_audit, allowed_raster_images=0):
+    """Reparse the delivered SVG without treating layout estimates as data errors."""
     result = dict(render_audit)
     try:
         root = ET.parse(str(svg_path)).getroot()
         all_elements = list(root.iter())
         ids = [element.attrib["id"] for element in all_elements if element.attrib.get("id")]
-        expected = set(result.get("expected_data_ids", []))
+        expected_list = list(result.get("expected_data_ids", []))
+        expected = set(expected_list)
         actual = expected.intersection(ids)
         texts = [element for element in all_elements if element.tag.rsplit("}", 1)[-1] == "text"]
         images = [element for element in all_elements if element.tag.rsplit("}", 1)[-1] == "image"]
+        allowed_raster_images = max(0, int(allowed_raster_images or 0))
         result.update({
             "xml_parse": "pass", "actual_svg_data_ids": sorted(actual), "actual_id_count": len(actual),
             "text_element_count": len(texts), "raster_image_count": len(images),
+            "allowed_raster_image_count": allowed_raster_images,
             "all_ids_unique": len(ids) == len(set(ids)), "text_editable": len(texts) > 0,
             "actual_missing_data_ids": sorted(expected - set(ids))
         })
-        result["status"] = "pass" if not result["actual_missing_data_ids"] and result["all_ids_unique"] and result["text_editable"] and not images and not result.get("unexpected_data_ids") else "fail"
+        mapping_ok = (
+            not result["actual_missing_data_ids"] and result["all_ids_unique"] and
+            len(actual) == len(expected_list) and not result.get("unexpected_data_ids") and
+            not result.get("duplicate_rendered_ids")
+        )
+        preservation_ok = result.get("source_preservation", "pass") == "pass"
+        raster_ok = len(images) == allowed_raster_images
+        result["data_mapping_status"] = "pass" if mapping_ok else "fail"
+        result["layout_status"] = result.get("layout_status", "pass")
+        result["layout_warning_count"] = len(result.get("layout_warnings", []))
+        result["status"] = "pass" if mapping_ok and preservation_ok and raster_ok and result["text_editable"] else "fail"
     except Exception as exc:
-        result.update({"xml_parse": "fail", "status": "fail", "error": str(exc)})
+        result.update({"xml_parse": "fail", "data_mapping_status": "fail", "status": "fail", "error": str(exc)})
     return result
 
 
@@ -150,12 +194,33 @@ def verification_records(font_report, annotation_report, render_audit, export_re
     records = []
     for check in annotation_report["checks"]:
         records.append({"check": check["check"], "result": check["result"], "detail": check["detail"]})
+    pdf = export_report.get("pdf", {})
+    text_evidence = pdf.get("text_evidence", {})
+    page_bounds = pdf.get("page_bounds", [])
+    if not page_bounds:
+        bounds_result = "not_verified"
+    elif any(item.get("span_bounds_status") == "pass" and (item.get("text_spans_outside_bounds") or 0) > 0 for item in page_bounds):
+        bounds_result = "fail"
+    elif all(item.get("span_bounds_status") == "pass" for item in page_bounds):
+        bounds_result = "pass"
+    else:
+        bounds_result = "not_verified"
+    text_detail = {
+        "status": text_evidence.get("status"), "backend": text_evidence.get("backend"),
+        "scope": text_evidence.get("scope"), "scientific_correctness_verified": False,
+        "pages": [{"page": item.get("page"), "character_count": item.get("character_count"), "text_truncated": item.get("text_truncated")} for item in text_evidence.get("pages", [])]
+    }
+    bounds_detail = [{"page": item.get("page"), "bounds": item.get("bounds"), "text_span_count": item.get("text_span_count"), "text_spans_outside_bounds": item.get("text_spans_outside_bounds"), "span_bounds_status": item.get("span_bounds_status")} for item in page_bounds]
+    pdf_summary = {key: pdf.get(key) for key in ("valid", "pages", "parse_backend", "fonts_embedded", "fonts_inspected")}
     records.extend([
-        {"check": "editable SVG and complete data-mark mapping", "result": render_audit.get("status", "fail"), "detail": "%s/%s mapped data-bearing IDs; XML=%s; text elements=%s" % (render_audit.get("actual_id_count", render_audit.get("rendered_count", 0)), render_audit.get("expected_count"), render_audit.get("xml_parse", "not_run"), render_audit.get("text_element_count", 0))},
+        {"check": "editable SVG and complete data-mark mapping", "result": render_audit.get("status", "fail"), "detail": "%s/%s mapped data-bearing IDs; data mapping=%s; XML=%s; text elements=%s" % (render_audit.get("actual_id_count", render_audit.get("rendered_count", 0)), render_audit.get("expected_count"), render_audit.get("data_mapping_status", "not_run"), render_audit.get("xml_parse", "not_run"), render_audit.get("text_element_count", 0))},
+        {"check": "measured text and annotation layout", "result": render_audit.get("layout_status", "pass"), "detail": render_audit.get("layout_warnings", [])},
         {"check": "font discovery, substitution and glyph coverage", "result": "fail" if font_report.get("status") == "fail" else "pass", "detail": font_report},
-        {"check": "PDF valid and opens", "result": "pass" if export_report.get("pdf", {}).get("valid") else "fail", "detail": export_report.get("pdf", {})},
+        {"check": "PDF valid and opens", "result": "pass" if pdf.get("valid") else "fail", "detail": pdf_summary},
+        {"check": "PDF text extraction evidence", "result": "pass" if text_evidence.get("status") == "pass" else "not_verified", "detail": text_detail},
+        {"check": "PDF text spans inside page bounds", "result": bounds_result, "detail": bounds_detail},
         {"check": "PNG valid, nonblank preview", "result": "pass" if export_report.get("png", {}).get("valid") and export_report.get("png", {}).get("non_blank") == "pass" else "fail", "detail": export_report.get("png", {})},
-        {"check": "PDF font embedding", "result": export_report.get("pdf", {}).get("fonts_embedded", "not_verified"), "detail": export_report.get("pdf", {}).get("fonts", [])}
+        {"check": "PDF font embedding", "result": pdf.get("fonts_embedded", "not_verified"), "detail": pdf.get("fonts", [])}
     ])
     return records
 
@@ -176,26 +241,37 @@ def initial_result(case_id, contract, notes=None):
 def _known_value(key, context):
     normalized = mark_file_field(key)
     artifacts = context["artifacts"]
+
+    def artifact_value(*names):
+        for name in names:
+            value = artifacts.get(name)
+            if value not in (None, ""):
+                return value
+        return None
+
     if normalized == "case_id":
         return context["case_id"]
+    if normalized in {"artifact", "artifacts", "output_artifacts"}:
+        return artifacts
     if normalized in {"editable_source", "editable_file", "source_file", "svg", "figure_svg", "main_figure", "figure"}:
-        return artifacts.get("editable_source")
+        return artifact_value("editable_source")
     if normalized in {"exports", "export_files", "exported_files", "rendered_exports"}:
-        return artifacts.get("exports")
+        return artifact_value("exports")
     if normalized in {"pdf", "figure_pdf"}:
-        return artifacts.get("pdf")
+        return artifact_value("pdf")
     if normalized in {"png", "preview", "figure_png", "rendered_preview"}:
-        return artifacts.get("preview")
+        return artifact_value("preview")
     if normalized in {"source_original", "original_svg", "source_svg", "input_svg"}:
-        return artifacts.get("source_original")
+        original = artifact_value("source_original")
+        return original if original is not None or normalized != "source_svg" else artifact_value("editable_source")
     if "data_map" in normalized or normalized in {"source_mapping", "value_mapping", "data_mapping"}:
-        return "data_map.json"
+        return artifact_value("data_map")
     if "annotation" in normalized and ("check" in normalized or "validation" in normalized):
-        return "annotation_check.json"
+        return artifact_value("annotation_check")
     if normalized in {"evidence", "source_evidence", "sources_and_evidence"}:
         return context["evidence"]
     if normalized in {"sources", "source_manifest", "source_records"}:
-        return "source_manifest.json"
+        return artifact_value("source_manifest")
     if normalized in {"verification", "checks", "validation", "export_checks"}:
         return context["verification"]
     if normalized in {"change_log", "changes", "modification_record", "edit_log"}:
@@ -206,10 +282,19 @@ def _known_value(key, context):
         return context["uncertainty"]
     if normalized in {"case_status", "status"}:
         return context["case_status"]
-    if normalized in {"chart_spec", "figure_spec"}:
-        return "chart_spec.json"
-    if normalized in {"result", "result_file"}:
-        return "result.json"
+    file_aliases = {
+        "chart_spec": "chart_spec", "figure_spec": "chart_spec",
+        "chart_spec_compiled": "chart_spec_compiled", "compiled_spec": "chart_spec_compiled",
+        "result": "result", "result_file": "result", "source_edit": "source_edit",
+        "render_audit": "render_audit", "export_report": "export_report",
+        "font_report": "font_report", "run_metadata": "run_metadata",
+        "source_inventory": "source_inventory", "reproduce": "reproduce",
+        "reproduce_script": "reproduce", "probe": "probe"
+    }
+    if normalized in file_aliases:
+        return artifact_value(file_aliases[normalized])
+    if normalized in artifacts and isinstance(artifacts[normalized], str):
+        return artifacts[normalized]
     return None
 
 
@@ -217,13 +302,15 @@ def _adapt_type(value, description):
     if value is None or not isinstance(description, dict):
         return value
     expected = description.get("type")
-    if isinstance(expected, list):
-        expected = next((item for item in expected if item != "null"), None)
-    if expected == "array" and not isinstance(value, list):
+    expected_types = expected if isinstance(expected, list) else [expected]
+    if any(_value_matches_type(value, type_name) for type_name in expected_types):
+        return value
+    selected = next((item for item in expected_types if item != "null"), None)
+    if selected == "array" and not isinstance(value, list):
         return [value]
-    if expected == "string" and not isinstance(value, str):
+    if selected == "string" and not isinstance(value, str):
         return __import__("json").dumps(value, ensure_ascii=False)
-    if expected == "object" and not isinstance(value, dict) and isinstance(value, str):
+    if selected == "object" and not isinstance(value, dict) and isinstance(value, str):
         return {"path": value}
     return value
 
@@ -266,16 +353,7 @@ def contract_type_errors(result, contract):
         expected = description.get("type")
         expected_types = expected if isinstance(expected, list) else [expected]
         value = result[key]
-        matches = []
-        for type_name in expected_types:
-            matches.append({
-                "string": isinstance(value, str), "array": isinstance(value, list),
-                "object": isinstance(value, dict), "boolean": isinstance(value, bool),
-                "number": isinstance(value, (int, float)) and not isinstance(value, bool),
-                "integer": isinstance(value, int) and not isinstance(value, bool),
-                "null": value is None,
-                None: True
-            }.get(type_name, True))
+        matches = [_value_matches_type(value, type_name) for type_name in expected_types]
         if expected_types and not any(matches):
             errors.append({"field": key, "expected_type": expected, "actual_type": type(value).__name__, "reason": "output_contract value has the wrong declared type", "blocking": True})
     return errors

@@ -54,16 +54,15 @@ def _categories(series):
     return list(values.values())
 
 
-def _sample_size_display(panel):
+def _sample_size_display(panel, mapped_marks):
+    """Summarize only marks that survived mapping, never omitted source rows."""
     pairs = []
-    for series in panel.get("series", []):
-        for row in series.get("rows", []):
-            if isinstance(row.get("n"), int):
-                pairs.append((quote_cell(row.get("x")), series.get("name"), row["n"]))
+    for entry in mapped_marks:
+        if type(entry.get("n")) is int and entry.get("n") > 0:
+            pairs.append((quote_cell(entry.get("x")), entry.get("series"), entry["n"]))
     if not pairs:
         return ""
-    total_rows = sum(len(series.get("rows", [])) for series in panel.get("series", []))
-    complete_n = len(pairs) == total_rows
+    complete_n = len(pairs) == len(mapped_marks)
     unique_n = sorted({item[2] for item in pairs})
     if complete_n and len(unique_n) == 1:
         return "n = %d per plotted group" % unique_n[0]
@@ -75,8 +74,10 @@ def _sample_size_display(panel):
 
 def _primary_entry(panel, series, row, mark_id, source):
     value = as_float(row.get("y"))
+    if panel.get("chart_type") == "box" and isinstance(row.get("box"), dict):
+        value = as_float(row["box"].get("median"))
     error_value = as_float(row.get("err"))
-    if error_value is not None and not math.isfinite(error_value):
+    if panel.get("chart_type") == "box" or error_value is not None and not math.isfinite(error_value):
         error_value = None
     entry = {
         "mark": mark_id, "mark_type": panel.get("chart_type"), "panel": panel.get("panel_id"),
@@ -168,8 +169,10 @@ def build_data_map(spec, manifest=None):
                 source = row.get("source", {})
                 mark_id = "%s-%s-%s-%d" % (safe_id(panel_id), safe_id(series["series_id"]), {"bar": "bar", "line": "point", "scatter": "point", "box": "box", "heatmap": "cell"}.get(chart_type, "mark"), r_index)
                 mapped_y = as_float(row.get("y"))
-                if (mapped_y is None or not math.isfinite(mapped_y)) and not row.get("box"):
-                    issues.append({"field": "panels.%s.%s.rows[%d]" % (panel_id, series.get("name"), r_index), "reason": "missing, non-numeric, or non-finite y was not converted to zero or drawn", "blocking": False})
+                if chart_type == "box" and isinstance(row.get("box"), dict):
+                    mapped_y = as_float(row["box"].get("median"))
+                if mapped_y is None or not math.isfinite(mapped_y):
+                    issues.append({"field": "panels.%s.%s.rows[%d]" % (panel_id, series.get("name"), r_index), "reason": "missing, non-numeric, or non-finite y/median was not converted to zero or drawn", "blocking": False})
                     continue
                 entry = _primary_entry(panel, series, row, mark_id, source)
                 if source.get("file") in manifest_hash:
@@ -225,7 +228,10 @@ def build_data_map(spec, manifest=None):
         else:
             domain_low, domain_high, tick_values = _nice_axis(low, high, include_zero=chart_type == "bar")
         y_ticks = [{"tick": "%s-y-tick-%d" % (panel_id, index), "value": value, "label": format_number(value, panel["number_format"])} for index, value in enumerate(tick_values, 1)]
-        categorical = _categories(panel.get("series", []))
+        categorical_by_key = OrderedDict()
+        for entry in panel_marks:
+            categorical_by_key.setdefault(quote_cell(entry.get("x")), entry.get("x"))
+        categorical = list(categorical_by_key.values())
         numeric_x = declared_numeric_x and categorical and all(as_float(value) is not None and math.isfinite(as_float(value)) for value in categorical)
         x_ticks, x_domain = [], None
         if numeric_x:
@@ -243,7 +249,7 @@ def build_data_map(spec, manifest=None):
             "y_scale": panel.get("y_scale", "linear"), "x_scale": panel.get("x_scale", "linear"),
             "x_kind": "numeric" if numeric_x else "categorical", "x_domain": x_domain,
             "categories": [quote_cell(value) for value in categorical], "x_ticks": x_ticks, "y_ticks": y_ticks,
-            "value_min": low, "value_max": high, "sample_size_display": _sample_size_display(panel),
+            "value_min": low, "value_max": high, "sample_size_display": _sample_size_display(panel, panel_marks),
             "primary_mark_ids": [entry["mark"] for entry in panel_marks]
         }
         panel_record["annotation_notes"] = _panel_annotation_notes(panel, panel_record, [aux for aux in auxiliary if aux.get("panel") == panel_id and aux.get("mark_type") == "error_bar"])

@@ -1,6 +1,7 @@
 import io
 import json
-from collections import OrderedDict
+import re
+from collections import Counter, OrderedDict
 from pathlib import Path
 from xml.etree import ElementTree as ET
 
@@ -19,7 +20,59 @@ def _xml_tag(element):
 
 CHECK_IDS = ["axis_labels_and_units", "scale_and_magnitude", "legend_series_alignment", "error_bar_semantics", "significance_annotations", "sample_size"]
 TEXT_ONLY_STYLE_ATTRIBUTES = {"font-size", "font-family", "font-weight", "font-style", "letter-spacing", "text-anchor", "fill", "stroke", "stroke-width", "opacity", "fill-opacity", "stroke-opacity"}
+TEXT_PLACEMENT_ATTRIBUTES = {"x", "y", "dx", "dy", "rotate", "transform"}
 NON_RENDERED_TEXT_CHILDREN = {"title", "desc", "metadata"}
+
+# set_attribute is deliberately limited to presentation. In particular, numeric
+# placement values are not scientific operands and must never enter validation_rows.
+COMMON_PRESENTATION_ATTRIBUTES = TEXT_ONLY_STYLE_ATTRIBUTES | {
+    "font-variant", "font-stretch", "font-size-adjust", "font-kerning",
+    "font-feature-settings", "word-spacing", "dominant-baseline",
+    "alignment-baseline", "baseline-shift", "direction", "unicode-bidi",
+    "writing-mode", "text-decoration", "fill-rule", "stroke-linecap",
+    "stroke-linejoin", "stroke-miterlimit", "stroke-dasharray",
+    "stroke-dashoffset", "color", "paint-order", "vector-effect",
+    "shape-rendering", "text-rendering", "image-rendering", "color-rendering",
+    "color-interpolation", "color-interpolation-filters", "clip-path",
+    "clip-rule", "mask", "filter", "marker-start", "marker-mid",
+    "marker-end", "display", "visibility", "overflow", "mix-blend-mode",
+    "isolation", "style"
+}
+PRESENTATION_ELEMENT_TAGS = {
+    "svg", "g", "defs", "symbol", "a", "switch", "path", "rect",
+    "circle", "ellipse", "line", "polyline", "polygon", "text", "tspan",
+    "textPath", "image", "use", "marker", "pattern", "clipPath", "mask",
+    "linearGradient", "radialGradient", "stop", "filter"
+}
+TAG_PRESENTATION_ATTRIBUTES = {
+    "text": TEXT_PLACEMENT_ATTRIBUTES,
+    "tspan": TEXT_PLACEMENT_ATTRIBUTES,
+    "stop": {"stop-color", "stop-opacity", "offset"},
+    "linearGradient": {"spreadMethod"},
+    "radialGradient": {"spreadMethod"}
+}
+TAG_DATA_GEOMETRY_ATTRIBUTES = {
+    "svg": {"x", "y", "width", "height", "viewBox", "preserveAspectRatio"},
+    "path": {"d", "pathLength"},
+    "rect": {"x", "y", "width", "height", "rx", "ry"},
+    "circle": {"cx", "cy", "r"},
+    "ellipse": {"cx", "cy", "rx", "ry"},
+    "line": {"x1", "y1", "x2", "y2"},
+    "polyline": {"points"},
+    "polygon": {"points"},
+    "image": {"x", "y", "width", "height", "preserveAspectRatio"},
+    "use": {"x", "y", "width", "height"},
+    "foreignObject": {"x", "y", "width", "height"},
+    "marker": {"refX", "refY", "markerWidth", "markerHeight", "viewBox"},
+    "pattern": {"x", "y", "width", "height", "viewBox", "patternTransform"},
+    "linearGradient": {"x1", "y1", "x2", "y2", "gradientTransform"},
+    "radialGradient": {"cx", "cy", "r", "fx", "fy", "fr", "gradientTransform"}
+}
+PROVENANCE_ATTRIBUTES = {
+    "data", "value", "raw-value", "raw_value", "source", "source-id",
+    "source_id", "source-value", "source_value", "provenance",
+    "provenance-id", "provenance_id"
+}
 
 
 def _signature(element):
@@ -57,6 +110,69 @@ def _collect_text(root):
             if visible:
                 labels.append(visible)
     return labels
+
+
+def _safe_presentation_value(value):
+    """Permit local paint/filter references but not external URL linking."""
+    lowered = value.lower()
+    if "javascript:" in lowered or "expression(" in lowered or "@import" in lowered:
+        return False
+    url_pattern = r"url\(\s*(['\"]?)(.*?)\1\s*\)"
+    for match in re.finditer(url_pattern, value, re.IGNORECASE):
+        if not match.group(2).strip().startswith("#"):
+            return False
+    # Any url() token left after removing well-formed local references is malformed.
+    residue = re.sub(url_pattern, "", value, flags=re.IGNORECASE)
+    return "url(" not in residue.lower()
+
+
+def _style_declarations_are_presentation(tag, value):
+    allowed = (COMMON_PRESENTATION_ATTRIBUTES | TAG_PRESENTATION_ATTRIBUTES.get(tag, set())) - {"style"}
+    for declaration in value.split(";"):
+        declaration = declaration.strip()
+        if not declaration:
+            continue
+        if ":" not in declaration:
+            return False
+        name, item_value = declaration.split(":", 1)
+        name = name.strip()
+        if name not in allowed or name.startswith("--") or not _safe_presentation_value(item_value):
+            return False
+    return True
+
+
+def _attribute_policy(element, attribute, value=""):
+    """Return (allowed, presentation_only, reason) for one attribute edit."""
+    tag = _xml_tag(element)
+    local_name = attribute.rsplit("}", 1)[-1] if isinstance(attribute, str) else ""
+    lowered = local_name.lower()
+    if lowered == "id":
+        return False, False, "the stable id attribute cannot be edited"
+    if lowered == "viewbox":
+        return False, False, "viewBox changes are data/layout geometry and require a separately sourced geometry operation"
+    if lowered == "href" or lowered.endswith(":href") or lowered in {"src", "target", "rel"}:
+        return False, False, "href and linking attributes are not presentation-only edits"
+    if lowered in PROVENANCE_ATTRIBUTES or lowered.startswith(("data-", "data_", "provenance-", "provenance_", "source-", "source_")):
+        return False, False, "provenance and data-value attributes cannot be rewritten by set_attribute"
+    if attribute in TAG_DATA_GEOMETRY_ATTRIBUTES.get(tag, set()):
+        return False, False, "SVG data geometry cannot be changed by set_attribute; a separately sourced geometry operation is required"
+    if attribute == "transform" and tag not in {"text", "tspan"}:
+        return False, False, "transform on non-text elements can change scientific geometry and is blocked"
+    allowed = COMMON_PRESENTATION_ATTRIBUTES | TAG_PRESENTATION_ATTRIBUTES.get(tag, set())
+    if tag not in PRESENTATION_ELEMENT_TAGS or attribute not in allowed:
+        return False, False, "unknown or unsupported attribute %r for SVG element %r; only explicitly allow-listed presentation attributes are supported" % (attribute, tag)
+    if attribute == "style" and not _style_declarations_are_presentation(tag, value):
+        return False, False, "style declarations must contain only allow-listed presentation properties for this element"
+    if not _safe_presentation_value(value):
+        return False, False, "external or malformed URL/CSS values are not allowed in presentation edits"
+    return True, True, ""
+
+
+def _presentation_operation(element, operation):
+    if operation.get("op") != "set_attribute":
+        return False
+    allowed, presentation_only, _ = _attribute_policy(element, operation.get("attribute") or "", str(operation.get("value", "")))
+    return allowed and presentation_only
 
 
 def edit_labels(spec, case_dir):
@@ -113,6 +229,11 @@ def perform_svg_edit(spec, case_dir, tables):
             ET.register_namespace(prefix, uri)
         except ValueError:
             pass
+    source_ids = [element.attrib["id"] for element in root.iter() if element.attrib.get("id")]
+    source_id_counts = Counter(source_ids)
+    duplicate_source_ids = sorted(element_id for element_id, count in source_id_counts.items() if count > 1)
+    if duplicate_source_ids:
+        issues.append({"field": "edit.source_svg", "reason": "source SVG contains duplicate element IDs: %s" % ", ".join(duplicate_source_ids), "blocking": True, "duplicate_ids": duplicate_source_ids})
     before = {element.attrib["id"]: element for element in root.iter() if element.attrib.get("id")}
     original_text = {element.attrib["id"]: _visible_text(element).strip() for element in root.iter() if _xml_tag(element) in {"text", "tspan"} and element.attrib.get("id")}
     parent_elements = {child: parent for parent in root.iter() for child in parent}
@@ -135,11 +256,13 @@ def perform_svg_edit(spec, case_dir, tables):
     source_sha256 = sha256_file(source_path)
     signatures = {id(element): _signature(element) for element in root.iter()}
     original_count = len(list(root.iter()))
+    original_raster_image_count = sum(1 for element in root.iter() if _xml_tag(element) == "image")
     operations = edit.get("operations") or []
     if not operations:
         issues.append({"field": "edit.operations", "reason": "at least one explicit operation is required", "blocking": True})
     changes = []
     touched = set()
+    applied_operation_indices = set()
     final_text_edits = {}
     validation_rows = []
     for index, operation in enumerate(operations, 1):
@@ -159,25 +282,30 @@ def perform_svg_edit(spec, case_dir, tables):
             attribute = "text"
         elif op == "set_attribute":
             attribute = operation.get("attribute")
-            if not attribute or attribute == "id":
-                issues.append({"field": "edit.operations[%d].attribute" % index, "reason": "attribute must be explicit and cannot replace the stable id", "blocking": True})
+            if not attribute:
+                issues.append({"field": "edit.operations[%d].attribute" % index, "reason": "attribute must be explicit", "blocking": True})
+                continue
+            new = str(operation.get("value", ""))
+            allowed, presentation_only, reason = _attribute_policy(element, attribute, new)
+            if not allowed:
+                issues.append({"field": "edit.operations[%d].attribute" % index, "reason": reason, "blocking": True, "attribute": attribute, "element_id": element_id})
                 continue
             old = element.attrib.get(attribute, "")
-            new = str(operation.get("value", ""))
             element.set(attribute, new)
         else:
             issues.append({"field": "edit.operations[%d].op" % index, "reason": "unsupported operation: %s" % op, "blocking": True})
             continue
         touched.add(element_id)
+        applied_operation_indices.add(index)
         if op == "set_text":
             final_text_edits[element_id] = operation
         source = operation.get("source") or {}
-        if source:
+        if op == "set_text" and source:
             if as_float(new) is not None:
                 validation_rows.append({"y": as_float(new), "source": source})
             else:
                 validation_rows.append({"y": 0, "source": dict(source, transformation={"operation": "non_numeric_label_edit"})})
-        elif as_float(new) is not None and attribute not in {"font-size", "stroke-width", "opacity", "fill-opacity", "stroke-opacity"}:
+        elif op == "set_text" and as_float(new) is not None:
             issues.append({"field": "edit.operations[%d].source" % index, "reason": "scientific numeric edit requires table/column/row/raw_value source", "blocking": True})
         changes.append({"file": "figure.svg", "element_id": element_id, "attribute": attribute, "old": old, "new": new, "reason": operation.get("reason") or "explicit requested edit", "source": source})
     if validation_rows:
@@ -284,7 +412,7 @@ def perform_svg_edit(spec, case_dir, tables):
     grouped = OrderedDict()
     for index, operation in enumerate(operations, 1):
         element_id = operation.get("element_id")
-        if element_id not in touched:
+        if index not in applied_operation_indices:
             continue
         grouped.setdefault(element_id, []).append((index, operation))
     # When only a leaf's presentation changes while its parent remains the complete
@@ -292,15 +420,16 @@ def perform_svg_edit(spec, case_dir, tables):
     for child_id, parent_id in parent_text_ids.items():
         if child_id not in grouped or parent_id not in preserved_numeric:
             continue
-        if all(operation.get("op") == "set_attribute" and operation.get("attribute") in TEXT_ONLY_STYLE_ATTRIBUTES for _, operation in grouped[child_id]):
+        if all(_presentation_operation(before[child_id], operation) for _, operation in grouped[child_id]):
             entry = preserved_numeric.pop(parent_id)
             entry["mark"] = child_id
             entry["text_container"] = parent_id
+            entry["presentation_only"] = True
             preserved_numeric[child_id] = entry
     marks = []
     for element_id, items in grouped.items():
         text_items = [(index, operation) for index, operation in items if operation.get("op") == "set_text"]
-        style_only = bool(items) and all(operation.get("op") == "set_attribute" and operation.get("attribute") in TEXT_ONLY_STYLE_ATTRIBUTES for _, operation in items)
+        style_only = bool(items) and all(_presentation_operation(before[element_id], operation) for _, operation in items)
         source_items = text_items[-1:] if text_items else items
         sources = [operation.get("source") for _, operation in source_items if operation.get("source")]
         source = sources[-1] if sources else {}
@@ -326,9 +455,10 @@ def perform_svg_edit(spec, case_dir, tables):
     for element_id, entry in preserved_numeric.items():
         if element_id not in grouped:
             marks.append(entry)
-        elif all(operation.get("op") == "set_attribute" and operation.get("attribute") in TEXT_ONLY_STYLE_ATTRIBUTES for _, operation in grouped[element_id]):
+        elif all(_presentation_operation(before[element_id], operation) for _, operation in grouped[element_id]):
             styled_sources = [operation.get("source") for _, operation in grouped[element_id] if operation.get("source")]
             entry["changes"] = [change for change in changes if change["element_id"] == element_id]
+            entry["presentation_only"] = True
             if styled_sources:
                 entry["style_sources"] = styled_sources
             marks = [existing for existing in marks if existing["mark"] != element_id]
@@ -341,21 +471,30 @@ def perform_svg_edit(spec, case_dir, tables):
         "source_svg_sha256": source_sha256, "marks": marks, "auxiliary_marks": [], "panels": [],
         "source_to_marks": source_index, "mark_to_source": {entry["mark"]: [entry["source_key"]] for entry in marks},
         "counts": {"primary": len(marks), "auxiliary": 0, "total_data_bearing": sum(1 for entry in marks if entry.get("value") is not None or entry.get("raw_value") is not None), "source_preserved_numeric_text": sum(1 for entry in marks if entry["mark_type"] == "source_preserved_numeric_text")},
-        "numeric_display_policy": "Unchanged complete numeric text is mapped by source SVG hash and its actual element ID, with complete-parent anchors preferred over duplicate child fragments; numeric leaf tspans are supported with this same source anchor when unchanged. Changed numeric text requires table/column/row/raw_value. Every numeric text edit must resolve to the same complete numeric value in its rendered parent; compound non-numeric labels and style-only sibling fragments cannot authorize a newly composed number. Descriptive title/desc/metadata subtrees are preserved but excluded from rendered numeric analysis; child tails remain rendered text. Style-only edits preserve numeric provenance, and mixed text/style operations derive display from actual final target text rather than from a style value. No pixel estimation or scientific recalculation."
+        "numeric_display_policy": "Unchanged complete numeric text is mapped by source SVG hash and its actual element ID, with complete-parent anchors preferred over duplicate child fragments; numeric leaf tspans are supported with this same source anchor when unchanged. Changed numeric text requires table/column/row/raw_value. Every numeric text edit must resolve to the same complete numeric value in its rendered parent; compound non-numeric labels and style-only sibling fragments cannot authorize a newly composed number. Descriptive title/desc/metadata subtrees are preserved but excluded from rendered numeric analysis; child tails remain rendered text. Style-only edits preserve numeric provenance, and mixed text/style operations derive display from actual final target text rather than from a style value. Text/tspan placement and all other allow-listed set_attribute operations are presentation-only and never scientific operands. Data geometry, linking, IDs, viewBox and provenance attributes are blocked. No pixel estimation or scientific recalculation."
     }
     after_ids = [element.attrib["id"] for element in root.iter() if element.attrib.get("id")]
+    after_raster_image_count = sum(1 for element in root.iter() if _xml_tag(element) == "image")
     unchanged_ok = all(_signature(element) == signatures[id(element)] for element in root.iter() if element.attrib.get("id") not in touched)
+    source_preservation = "pass" if unchanged_ok and len(list(root.iter())) == original_count and after_raster_image_count == original_raster_image_count else "fail"
+    all_ids_unique = len(after_ids) == len(set(after_ids)) and not duplicate_source_ids
+    text_editable = bool(_collect_text(root))
+    expected_data_ids = [entry["mark"] for entry in marks]
+    missing_data_ids = [element_id for element_id in expected_data_ids if element_id not in after_ids]
+    blocking_issues = [issue for issue in issues if issue.get("blocking")]
     svg = ET.tostring(root, encoding="utf-8", xml_declaration=True).decode("utf-8") + "\n"
     audit = {
-        "xml_parse": "pass", "source_preservation": "pass" if unchanged_ok and len(list(root.iter())) == original_count else "fail",
+        "xml_parse": "pass", "source_preservation": source_preservation,
         "original_element_count": original_count, "edited_element_count": len(list(root.iter())),
         "original_ids": sorted(before), "result_ids": sorted(after_ids), "changed_element_ids": sorted(touched),
-        "unchanged_direct_signatures_preserved": unchanged_ok,
-        "expected_data_ids": [entry["mark"] for entry in marks], "actual_id_count": sum(1 for entry in marks if entry["mark"] in after_ids),
-        "expected_count": len(marks), "actual_missing_data_ids": [entry["mark"] for entry in marks if entry["mark"] not in after_ids],
-        "all_ids_unique": len(after_ids) == len(set(after_ids)), "text_editable": bool(_collect_text(root)),
+        "duplicate_source_ids": duplicate_source_ids, "unchanged_direct_signatures_preserved": unchanged_ok,
+        "expected_data_ids": expected_data_ids, "actual_id_count": sum(1 for element_id in expected_data_ids if element_id in after_ids),
+        "expected_count": len(marks), "actual_missing_data_ids": missing_data_ids,
+        "all_ids_unique": all_ids_unique, "text_editable": text_editable,
+        "allowed_raster_image_count": original_raster_image_count, "raster_image_count": after_raster_image_count,
         "unexpected_data_ids": [], "text_element_count": len(_collect_text(root)),
-        "status": "pass" if unchanged_ok and not issues and all(entry["mark"] in after_ids for entry in marks) else "fail"
+        "blocking_issue_count": len(blocking_issues),
+        "status": "pass" if source_preservation == "pass" and all_ids_unique and text_editable and not blocking_issues and not missing_data_ids and len(expected_data_ids) == sum(1 for element_id in expected_data_ids if element_id in after_ids) else "fail"
     }
-    edit_record = {"source_svg": str(source_path), "source_sha256": source_sha256, "result_sha256": sha256_text(svg), "operation_count": len(changes), "preserved_numeric_text_count": sum(1 for entry in marks if entry["mark_type"] == "source_preserved_numeric_text"), "annotation_review": _edit_annotation_report(edit)}
+    edit_record = {"source_svg": str(source_path), "source_sha256": source_sha256, "result_sha256": sha256_text(svg), "operation_count": len(changes), "preserved_numeric_text_count": sum(1 for entry in marks if entry["mark_type"] == "source_preserved_numeric_text"), "allowed_raster_image_count": original_raster_image_count, "annotation_review": _edit_annotation_report(edit)}
     return svg, data_map, changes, evidence, {"render_audit": audit, "annotation": _edit_annotation_report(edit), "edit_record": edit_record}, issues

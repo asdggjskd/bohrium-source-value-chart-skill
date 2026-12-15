@@ -70,6 +70,10 @@ def contract_description(contract, key):
             return contract["properties"][key]
         if isinstance(contract.get("fields"), dict) and key in contract["fields"]:
             return contract["fields"][key]
+        if isinstance(contract.get("fields"), list):
+            for item in contract["fields"]:
+                if (isinstance(item, str) and item == key) or (isinstance(item, dict) and item.get("name") == key):
+                    return item
         return contract.get(key)
     return None
 
@@ -330,6 +334,24 @@ def read_markdown_tables(path, entry):
     return tables
 
 
+def _record_columns(records):
+    """Return stable union columns for an unambiguous array of flat records."""
+    if not isinstance(records, list) or not records or any(not isinstance(row, dict) or not row for row in records):
+        return None
+    if any(("columns" in row or "headers" in row) and ("rows" in row or "data" in row) for row in records):
+        return None
+    columns = []
+    for row in records:
+        for key, value in row.items():
+            if key in {"_row", "row_number"}:
+                continue
+            if isinstance(value, (dict, list)):
+                return None
+            if key not in columns:
+                columns.append(key)
+    return columns or None
+
+
 def embedded_tables(case_path, case):
     entry_path = Path(case_path)
     result = []
@@ -339,20 +361,27 @@ def embedded_tables(case_path, case):
             return
         columns = value.get("columns") or value.get("headers")
         rows = value.get("rows") or value.get("data")
-        if not isinstance(columns, list) or not isinstance(rows, list) or not rows:
+        if not isinstance(rows, list) or not rows:
+            return
+        if not isinstance(columns, list) and isinstance(rows[0], dict):
+            columns = _record_columns(rows)
+        if not isinstance(columns, list) or not columns:
             return
         names = unique_columns(columns)
         converted = []
         for offset, row in enumerate(rows):
             if isinstance(row, dict):
                 values = [row.get(column, row.get(str(column))) for column in columns]
-                row_number = int(row.get("_row", row.get("row_number", offset + 1)))
+                try:
+                    row_number = int(row.get("_row", row.get("row_number", offset + 1)))
+                except (TypeError, ValueError, OverflowError):
+                    return
             elif isinstance(row, list):
                 values = row
                 row_number = offset + 1
             else:
                 continue
-            padded = values + [None] * max(0, len(names) - len(values))
+            padded = list(values) + [None] * max(0, len(names) - len(values))
             converted.append({"row": row_number, "values": {col: padded[pos] if pos < len(padded) else None for pos, col in enumerate(names)}, "quote": json.dumps(row, ensure_ascii=False), "formulas": {}})
         if converted:
             result.append({"name": str(value.get("name") or value.get("table") or name), "file": entry_path.name, "columns": names, "rows": converted, "embedded": True})
@@ -362,16 +391,48 @@ def embedded_tables(case_path, case):
         for index, value in enumerate(tables, 1):
             convert(value, "table_%d" % index)
     elif isinstance(tables, dict):
-        for name, value in tables.items():
-            convert(value, name)
+        if isinstance(tables.get("rows") or tables.get("data"), list):
+            convert(tables, str(tables.get("name") or entry_path.name))
+        else:
+            for name, value in tables.items():
+                convert(value, name)
     for key in ("datasets", "data"):
         value = case.get(key)
         if isinstance(value, list):
-            for index, item in enumerate(value, 1):
-                convert(item, "%s_%d" % (key, index))
+            if _record_columns(value):
+                convert({"name": key, "data": value}, key)
+            else:
+                for index, item in enumerate(value, 1):
+                    convert(item, "%s_%d" % (key, index))
         elif isinstance(value, dict):
             convert(value, key)
     return result
+
+
+def _json_tables(path, entry, notes):
+    """Read data JSON only; never reinterpret a separate case envelope as rows."""
+    value = read_json(path)
+    envelope_keys = {"case_id", "output_contract", "contract", "contracts", "chart", "chart_spec", "plot", "figure", "panels", "edit"}
+    direct_table = isinstance(value, dict) and isinstance(value.get("rows") or value.get("data"), list)
+    if isinstance(value, dict) and (envelope_keys.intersection(value) or ("id" in value and not direct_table)):
+        notes.append("Skipped separate case envelope during table discovery: %s" % entry["name"])
+        return []
+    if direct_table:
+        table_value = dict(value)
+        table_value.setdefault("name", entry["name"])
+        return embedded_tables(path, {"tables": [table_value]})
+    if isinstance(value, list):
+        if _record_columns(value):
+            return embedded_tables(path, {"tables": [{"name": entry["name"], "data": value}]})
+        # A JSON array may instead be an array of explicit table objects.
+        if all(isinstance(item, dict) for item in value):
+            return embedded_tables(path, {"tables": value})
+        notes.append("Skipped ambiguous JSON array during table discovery: %s" % entry["name"])
+        return []
+    if isinstance(value, dict):
+        return embedded_tables(path, {"tables": value.get("tables", value)})
+    notes.append("Skipped non-tabular JSON value during table discovery: %s" % entry["name"])
+    return []
 
 
 def load_tables(case_path, case, manifest, notes):
@@ -397,11 +458,7 @@ def load_tables(case_path, case, manifest, notes):
                     tables.extend(loaded)
                     entry["table_metadata"] = metadata
             elif suffix == ".json" and path.resolve() != Path(case_path).resolve():
-                value = read_json(path)
-                if isinstance(value, dict) and ("output_contract" in value or "case_id" in value):
-                    notes.append("Skipped separate case envelope during table discovery: %s" % entry["name"])
-                    continue
-                tables.extend(embedded_tables(path, {"tables": value.get("tables", value) if isinstance(value, dict) else value}))
+                tables.extend(_json_tables(path, entry, notes))
         except Exception as exc:
             notes.append("Failed to parse %s: %s" % (entry["name"], exc))
     return tables

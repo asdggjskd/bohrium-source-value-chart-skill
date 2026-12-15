@@ -21,6 +21,19 @@ from lib.util import deep_merge, read_json, sha256_file, write_json, write_text
 from lib.verify import annotation_checks, apply_contract, contract_missing_fields, contract_type_errors, independent_svg_audit, initial_result, synchronize_status, verification_records
 
 
+ARTIFACT_FILES = {
+    "result": "result.json", "probe": "probe.json", "editable_source": "figure.svg",
+    "pdf": "figure.pdf", "preview": "figure.png", "source_original": "source_original.svg",
+    "data_map": "data_map.json", "annotation_check": "annotation_check.json",
+    "chart_spec": "chart_spec.json", "chart_spec_compiled": "chart_spec.compiled.json",
+    "render_audit": "render_audit.json", "verification": "verification.json",
+    "export_report": "export_report.json", "font_report": "font_report.json",
+    "source_manifest": "source_manifest.json", "source_inventory": "source_inventory.json",
+    "source_edit": "source_edit.json", "run_metadata": "run_metadata.json",
+    "evidence": "evidence.json", "reproduce": "reproduce.sh"
+}
+
+
 def _labels(spec):
     values = [spec.get("title"), spec.get("caption")]
     for panel in spec.get("panels", []):
@@ -37,6 +50,62 @@ def _labels(spec):
 
 def _blocking_reasons(missing):
     return [item for item in missing if item.get("blocking", True)]
+
+
+def _artifact_registry(out):
+    """Return relative paths only for real, nonempty files in this output directory."""
+    artifacts = {}
+    for key, filename in ARTIFACT_FILES.items():
+        path = Path(out) / filename
+        try:
+            if path.is_file() and path.stat().st_size > 0:
+                artifacts[key] = filename
+        except OSError:
+            continue
+    exports = [filename for filename in ("figure.pdf", "figure.png") if filename in artifacts.values()]
+    if exports:
+        artifacts["exports"] = exports
+    return artifacts
+
+
+def _append_unique_issue(missing, issue):
+    identity = (issue.get("field"), issue.get("reason"), issue.get("expected_type"), issue.get("actual_type"))
+    if not any((item.get("field"), item.get("reason"), item.get("expected_type"), item.get("actual_type")) == identity for item in missing):
+        missing.append(issue)
+
+
+def _finalize(result, contract, out, case_id, case_status, evidence=None, verification=None, changes=None):
+    """Apply every output contract through the same real-artifact/status path."""
+    missing = result.setdefault("missing_information", [])
+    if evidence is not None:
+        result["evidence"] = evidence
+    if verification is not None:
+        result["verification"] = verification
+        write_json(Path(out) / "verification.json", verification)
+    if changes is not None:
+        result["change_log"] = changes
+    artifacts = _artifact_registry(out)
+    result["artifact"] = artifacts
+    context = {
+        "case_id": case_id, "artifacts": artifacts, "evidence": result.get("evidence", []),
+        "verification": result.get("verification", []), "change_log": result.get("change_log", []),
+        "missing_information": missing, "uncertainty": result.get("uncertainty", []),
+        "case_status": case_status
+    }
+    apply_contract(result, contract, context)
+    for issue in contract_type_errors(result, contract):
+        _append_unique_issue(missing, issue)
+    for key in contract_missing_fields(result, contract):
+        _append_unique_issue(missing, {"field": key, "reason": "required output_contract root key is absent", "blocking": True})
+    result["missing_information"] = missing
+    final_status = case_status
+    if final_status != "failed" and _blocking_reasons(missing):
+        final_status = "blocked"
+    elif final_status == "complete" and (missing or any(item.get("result") == "fail" for item in result.get("verification", []))):
+        final_status = "incomplete"
+    synchronize_status(result, contract, final_status)
+    write_json(Path(out) / "result.json", result)
+    return result
 
 
 def _reproduce_command(case_path, out):
@@ -129,13 +198,9 @@ def run(case_path, out_dir, spec_path=None):
         result["evidence"] = evidence
         write_json(out / "result.json", result)
 
-        if missing and _blocking_reasons(missing):
-            result["verification"] = [{"check": "source and specification validation", "result": "fail", "detail": _blocking_reasons(missing)}]
-            synchronize_status(result, contract, "blocked")
-            apply_contract(result, contract, {"case_id": case_id, "artifacts": {}, "evidence": evidence, "verification": result["verification"], "change_log": [], "missing_information": missing, "uncertainty": result["uncertainty"], "case_status": "blocked"})
-            synchronize_status(result, contract, "blocked")
-            write_json(out / "result.json", result)
-            return result
+        if _blocking_reasons(missing):
+            verification = [{"check": "source and specification validation", "result": "fail", "detail": _blocking_reasons(missing)}]
+            return _finalize(result, contract, out, case_id, "blocked", evidence, verification, [])
 
         if spec.get("edit") and not spec.get("panels"):
             font_report = select_font(_labels(spec) + edit_labels(spec, Path(case_path).resolve().parent), spec.get("style"))
@@ -148,11 +213,8 @@ def run(case_path, out_dir, spec_path=None):
             missing.extend(edit_issues)
             evidence.extend(edit_evidence)
             if not svg_text or _blocking_reasons(missing):
-                result.update({"case_status": "blocked", "missing_information": missing, "evidence": evidence, "verification": [{"check": "source-preserving SVG edit", "result": "fail", "detail": missing}]})
-                apply_contract(result, contract, {"case_id": case_id, "artifacts": {}, "evidence": evidence, "verification": result["verification"], "change_log": changes, "missing_information": missing, "uncertainty": result["uncertainty"], "case_status": "blocked"})
-                synchronize_status(result, contract, "blocked")
-                write_json(out / "result.json", result)
-                return result
+                verification = [{"check": "source-preserving SVG edit", "result": "fail", "detail": missing}]
+                return _finalize(result, contract, out, case_id, "blocked", evidence, verification, changes)
             write_text(out / "figure.svg", svg_text)
             source_svg = Path(spec["edit"]["source_svg"])
             if not source_svg.is_absolute():
@@ -160,34 +222,29 @@ def run(case_path, out_dir, spec_path=None):
             shutil.copyfile(str(source_svg), str(out / "source_original.svg"))
             write_json(out / "data_map.json", data_map)
             write_json(out / "source_edit.json", edit_reports["edit_record"])
-            render_audit = edit_reports["render_audit"]
+            render_audit = independent_svg_audit(
+                out / "figure.svg", data_map, edit_reports["render_audit"],
+                allowed_raster_images=edit_reports["render_audit"].get("allowed_raster_image_count", 0)
+            )
             annotation_report = edit_reports["annotation"]
             write_json(out / "render_audit.json", render_audit)
             write_json(out / "annotation_check.json", annotation_report)
             export_report = export_figure(out / "figure.svg", out, dpi=export_dpi)
             write_json(out / "export_report.json", export_report)
             verification = verification_records(font_report, annotation_report, render_audit, export_report)
-            write_json(out / "verification.json", verification)
             for field, report in (("render_audit", render_audit), ("annotation_check", annotation_report), ("export", export_report)):
                 if (report.get("all_pass") is False) or (field != "annotation_check" and report.get("status") != "pass"):
                     missing.append({"field": field, "reason": "post-edit validation did not pass", "blocking": False})
-            artifacts = {"editable_source": "figure.svg", "preview": "figure.png" if (out / "figure.png").is_file() else None, "pdf": "figure.pdf" if (out / "figure.pdf").is_file() else None, "exports": [name for name in ("figure.pdf", "figure.png") if (out / name).is_file()], "source_original": "source_original.svg"}
-            if not artifacts["preview"] or not artifacts["pdf"]:
-                missing.append({"field": "exports", "reason": "edited SVG lacks a valid PDF/PNG export", "blocking": False})
+            artifacts = _artifact_registry(out)
+            if not artifacts.get("preview") or not artifacts.get("pdf"):
+                missing.append({"field": "exports", "reason": "edited SVG lacks a real PDF/PNG export", "blocking": False})
             failed_verifications = [record for record in verification if record.get("result") == "fail"]
             if failed_verifications:
                 missing.append({"field": "verification", "reason": "one or more required post-edit verification records failed", "blocking": False})
             case_status = "complete" if not missing and not failed_verifications and annotation_report.get("all_pass") and render_audit.get("status") == "pass" and export_report.get("status") == "pass" else "incomplete"
             write_text(out / "reproduce.sh", _reproduce_command(case_path, out))
             write_json(out / "run_metadata.json", {"entrypoint": "run.py", "mode": "source_preserving_svg_edit", "python": probe["python"], "case_sha256": sha256_file(case_path), "figure_svg_sha256": sha256_file(out / "figure.svg"), "data_map_sha256": sha256_file(out / "data_map.json"), "export": export_report, "network_used": False})
-            context = {"case_id": case_id, "artifacts": artifacts, "evidence": evidence, "verification": verification, "change_log": changes, "missing_information": missing, "uncertainty": result["uncertainty"], "case_status": case_status}
-            result.update({"case_status": case_status, "artifact": artifacts, "evidence": evidence, "verification": verification, "change_log": changes, "missing_information": missing})
-            apply_contract(result, contract, context)
-            missing.extend(contract_type_errors(result, contract))
-            synchronize_status(result, contract, "blocked" if _blocking_reasons(missing) else ("incomplete" if missing else case_status))
-            result["artifact"].update({"data_map": "data_map.json", "annotation_check": "annotation_check.json", "source_original": "source_original.svg", "source_edit": "source_edit.json", "reproduce": "reproduce.sh"})
-            write_json(out / "result.json", result)
-            return result
+            return _finalize(result, contract, out, case_id, case_status, evidence, verification, changes)
 
         font_report = select_font(_labels(spec), spec.get("style"))
         write_json(out / "font_report.json", font_report)
@@ -195,29 +252,19 @@ def run(case_path, out_dir, spec_path=None):
             result["uncertainty"].append("Font substitution: %s -> %s" % (font_report["requested"], font_report["selected"]))
         if font_report.get("status") == "fail":
             missing.append({"field": "font", "reason": "Required glyphs are not covered by an installed font; no figure was emitted to avoid tofu boxes", "blocking": True, "detail": font_report.get("glyph_coverage")})
-            result.update({"case_status": "blocked", "missing_information": missing, "verification": [{"check": "font glyph coverage", "result": "fail", "detail": font_report}]})
-            apply_contract(result, contract, {"case_id": case_id, "artifacts": {}, "evidence": evidence, "verification": result["verification"], "change_log": [], "missing_information": missing, "uncertainty": result["uncertainty"], "case_status": "blocked"})
-            synchronize_status(result, contract, "blocked")
-            write_json(out / "result.json", result)
-            return result
+            verification = [{"check": "font glyph coverage", "result": "fail", "detail": font_report}]
+            return _finalize(result, contract, out, case_id, "blocked", evidence, verification, [])
 
         data_map, map_issues = build_data_map(spec, manifest)
         write_json(out / "data_map.json", data_map)
         write_json(out / "chart_spec.compiled.json", spec)
         missing.extend(map_issues)
         if _blocking_reasons(map_issues):
-            result.update({"case_status": "blocked", "missing_information": missing, "verification": [{"check": "data map validity", "result": "fail", "detail": map_issues}]})
-            apply_contract(result, contract, {"case_id": case_id, "artifacts": {}, "evidence": evidence, "verification": result["verification"], "change_log": [], "missing_information": missing, "uncertainty": result["uncertainty"], "case_status": "blocked"})
-            synchronize_status(result, contract, "blocked")
-            write_json(out / "result.json", result)
-            return result
+            verification = [{"check": "data map validity", "result": "fail", "detail": map_issues}]
+            return _finalize(result, contract, out, case_id, "blocked", evidence, verification, [])
         if not data_map.get("marks") or not data_map.get("panels"):
             missing.append({"field": "source_data", "reason": "no finite, source-mapped chart marks remain after conservative parsing", "blocking": True})
-            result.update({"case_status": "blocked", "missing_information": missing})
-            apply_contract(result, contract, {"case_id": case_id, "artifacts": {}, "evidence": evidence, "verification": [], "change_log": [], "missing_information": missing, "uncertainty": result["uncertainty"], "case_status": "blocked"})
-            synchronize_status(result, contract, "blocked")
-            write_json(out / "result.json", result)
-            return result
+            return _finalize(result, contract, out, case_id, "blocked", evidence, [], [])
 
         svg_text, render_audit = render_figure(spec, data_map, spec["style"], font_report)
         write_text(out / "figure.svg", svg_text)
@@ -228,15 +275,16 @@ def run(case_path, out_dir, spec_path=None):
         annotation_report = annotation_checks(spec, data_map, Path(out / "figure.svg").read_text(encoding="utf-8"))
         write_json(out / "annotation_check.json", annotation_report)
         verification = verification_records(font_report, annotation_report, render_audit, export_report)
-        write_json(out / "verification.json", verification)
 
         if spec.get("review_status") == "inferred_requires_confirmation":
             verification.append({"check": "scientific interpretation reviewed", "result": "fail", "detail": "Draft inference requires Agent inspection and rerun with --spec"})
-        for report_name, report in (("render validation", render_audit), ("annotation validation", annotation_report), ("export validation", export_report)):
-            if report.get("status") != "pass" and report_name != "annotation validation":
+        for report_name, report in (("render validation", render_audit), ("export validation", export_report)):
+            if report.get("status") != "pass":
                 missing.append({"field": report_name, "reason": "reported status is not pass; see associated JSON", "blocking": False})
         if not annotation_report.get("all_pass"):
             missing.append({"field": "annotation_check", "reason": "one or more of the six required checks failed", "blocking": False})
+        if render_audit.get("layout_warnings"):
+            missing.append({"field": "layout", "reason": "one or more measured layout warnings require visual review; data-mark mapping status is reported separately", "blocking": False, "warnings": render_audit["layout_warnings"]})
         if result["parse"]["status"] != "ok":
             missing.append({"field": "parse", "reason": "one or more supplied inputs could not be parsed fully", "blocking": False})
         if export_report.get("pdf", {}).get("fonts_embedded") == "fail":
@@ -246,40 +294,24 @@ def run(case_path, out_dir, spec_path=None):
         if any(item.get("verification") == "quote_only" for item in evidence):
             result["uncertainty"].append("Some values have quote-level evidence because no structured table could verify their cells independently")
 
-        artifacts = {"editable_source": "figure.svg", "preview": "figure.png" if (out / "figure.png").is_file() else None, "pdf": "figure.pdf" if (out / "figure.pdf").is_file() else None, "exports": []}
-        for filename in ("figure.pdf", "figure.png"):
-            if (out / filename).is_file():
-                artifacts["exports"].append(filename)
         changes = [{"file": "figure.svg", "change": "generated from chart_spec.json and data_map.json", "reason": "source-bound chart generation", "source": "source_manifest.json"}]
         for panel in spec.get("panels", []):
             if panel.get("aggregation_applied"):
                 changes.append({"file": "data_map.json", "change": "explicit aggregation compiled", "reason": panel["aggregation_applied"], "panel": panel.get("panel_id")})
         if font_report.get("substitution_record"):
             changes.append({"file": "figure.svg", "change": "font substituted", "reason": font_report["substitution_record"]})
-        artifact_missing = []
+        write_text(out / "reproduce.sh", _reproduce_command(case_path, out))
+        metadata = {"entrypoint": "run.py", "mode": "chart_generation", "python": probe["python"], "case_sha256": sha256_file(case_path), "figure_svg_sha256": sha256_file(out / "figure.svg"), "data_map_sha256": sha256_file(out / "data_map.json"), "layout_status": render_audit.get("layout_status"), "requested_canvas": render_audit.get("requested_canvas"), "effective_canvas": render_audit.get("effective_canvas"), "export": export_report, "network_used": False}
+        write_json(out / "run_metadata.json", metadata)
+        artifacts = _artifact_registry(out)
         for key in ("editable_source", "preview", "pdf"):
             if not artifacts.get(key):
-                artifact_missing.append({"field": key, "reason": "required real artifact was not successfully generated", "blocking": False})
-        missing.extend(artifact_missing)
+                missing.append({"field": key, "reason": "required real artifact was not successfully generated", "blocking": False})
         failed_verifications = [record for record in verification if record.get("result") == "fail"]
         case_status = "complete" if not missing and not failed_verifications and not _blocking_reasons(missing) else "incomplete"
         if spec.get("review_status") == "inferred_requires_confirmation":
             case_status = "incomplete"
-        write_text(out / "reproduce.sh", _reproduce_command(case_path, out))
-        metadata = {"entrypoint": "run.py", "python": probe["python"], "case_sha256": sha256_file(case_path), "figure_svg_sha256": sha256_file(out / "figure.svg"), "data_map_sha256": sha256_file(out / "data_map.json"), "export": export_report, "network_used": False}
-        write_json(out / "run_metadata.json", metadata)
-        context = {"case_id": case_id, "artifacts": artifacts, "evidence": evidence, "verification": verification, "change_log": changes, "missing_information": missing, "uncertainty": result["uncertainty"], "case_status": case_status}
-        result.update({"case_status": case_status, "artifact": artifacts, "verification": verification, "change_log": changes, "missing_information": missing})
-        apply_contract(result, contract, context)
-        missing.extend(contract_type_errors(result, contract))
-        for missing_key in contract_missing_fields(result, contract):
-            missing.append({"field": missing_key, "reason": "required output_contract root key is absent", "blocking": True})
-        result["missing_information"] = missing
-        write_json(out / "verification.json", verification)
-        synchronize_status(result, contract, "blocked" if _blocking_reasons(missing) else case_status)
-        result["artifact"] = {"editable_source": artifacts.get("editable_source"), "exports": artifacts["exports"], "preview": artifacts.get("preview"), "data_map": "data_map.json", "annotation_check": "annotation_check.json", "source_manifest": "source_manifest.json", "chart_spec": "chart_spec.json", "chart_spec_compiled": "chart_spec.compiled.json", "reproduce": "reproduce.sh"}
-        write_json(out / "result.json", result)
-        return result
+        return _finalize(result, contract, out, case_id, case_status, evidence, verification, changes)
     except Exception as exc:
         note = {"field": "runtime", "reason": "%s: %s" % (type(exc).__name__, exc), "blocking": True}
         existing_missing = result.get("missing_information", [])
@@ -290,12 +322,13 @@ def run(case_path, out_dir, spec_path=None):
             result["parse"]["status"] = "partial"
         result["parse"].setdefault("notes", []).append("Execution stopped safely; no success inferred from partial artifacts")
         try:
-            apply_contract(result, contract, {"case_id": case_id, "artifacts": result.get("artifact", {}), "evidence": result.get("evidence", []), "verification": result.get("verification", []), "change_log": result.get("change_log", []), "missing_information": existing_missing, "uncertainty": result.get("uncertainty", []), "case_status": "failed"})
-        except Exception:
-            pass
-        synchronize_status(result, contract, "failed")
-        write_json(out / "result.json", result)
-        return result
+            return _finalize(result, contract, out, case_id, "failed")
+        except Exception as finalization_error:
+            result["artifact"] = _artifact_registry(out)
+            result["parse"]["notes"].append("Contract finalization failed: %s" % finalization_error)
+            synchronize_status(result, contract, "failed")
+            write_json(out / "result.json", result)
+            return result
 
 
 def main():

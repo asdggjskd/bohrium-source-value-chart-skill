@@ -7,7 +7,7 @@ import subprocess
 from collections import OrderedDict
 from pathlib import Path
 
-from .util import as_float, deep_merge, format_number, percentile_linear, quote_cell
+from .util import as_float, percentile_linear, quote_cell
 
 CHART_ALIASES = {
     "柱状图": "bar", "柱形图": "bar", "条形图": "bar", "bar": "bar", "column": "bar",
@@ -15,9 +15,25 @@ CHART_ALIASES = {
     "箱线图": "box", "箱形图": "box", "box": "box", "boxplot": "box",
     "热图": "heatmap", "heatmap": "heatmap", "heat map": "heatmap"
 }
-ERROR_NAMES = {"sd": "SD", "std": "SD", "standard deviation": "SD", "sem": "SEM", "se": "SEM", "ci95": "CI95", "95% ci": "CI95", "ci90": "CI90", "ci99": "CI99"}
+# Keys are normalized by _error_name before lookup.  Long tokens are matched
+# before short tokens so, for example, standard_deviation is not read as SD_A.
+ERROR_NAMES = {
+    "sd": "SD", "std": "SD", "standard_deviation": "SD", "standard_dev": "SD",
+    "sem": "SEM", "se": "SEM", "standard_error": "SEM",
+    "standard_error_of_mean": "SEM", "standard_error_of_the_mean": "SEM",
+    "ci95": "CI95", "ci_95": "CI95", "95_ci": "CI95", "95_percent_ci": "CI95",
+    "ci90": "CI90", "ci_90": "CI90", "90_ci": "CI90", "90_percent_ci": "CI90",
+    "ci99": "CI99", "ci_99": "CI99", "99_ci": "CI99", "99_percent_ci": "CI99"
+}
 ERROR_COLUMN_NAMES = set(ERROR_NAMES) | {"error", "err", "error_bar", "errorbar"}
+_ERROR_TOKEN_NAMES = dict(ERROR_NAMES)
+_ERROR_TOKEN_NAMES.update({"error": None, "err": None, "error_bar": None, "errorbar": None})
 SUPPORTED_BOX_METHOD = "Tukey 1.5*IQR whiskers; linear (R type 7) quartiles"
+_DERIVED_OPERATIONS = {"affine", "mean", "median", "boxplot", "non_numeric_label_edit"}
+_SUMMARY_LINKED_FIELDS = (
+    "error_column", "error_raw", "n_column", "n_raw",
+    "significance_column", "significance_raw", "error_sharing"
+)
 
 
 def _chart_config(case):
@@ -49,8 +65,17 @@ def _task_chart_type(task_text):
 
 
 def _clean_name(value):
+    """Compatibility normalization used for explicit column requests."""
     text = str(value or "").strip().lower()
     text = re.sub(r"\([^)]*\)|\[[^]]*]", "", text)
+    return re.sub(r"[^a-z0-9\u4e00-\u9fff]+", "_", text).strip("_")
+
+
+def _error_name(value):
+    """Normalize an error header without discarding parenthesized semantics."""
+    text = str(value or "").strip().lower()
+    text = text.replace("％", "%")
+    text = re.sub(r"[\(\)\[\]{}]+", "_", text)
     return re.sub(r"[^a-z0-9\u4e00-\u9fff]+", "_", text).strip("_")
 
 
@@ -63,6 +88,11 @@ def _exact_column(columns, requested):
     return None
 
 
+def _identity_key(value):
+    """A typed, structured key; display strings are never used as identity."""
+    return json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"), default=str)
+
+
 def _numeric_counts(table):
     counts = {}
     for column in table["columns"]:
@@ -72,10 +102,17 @@ def _numeric_counts(table):
     return counts
 
 
-def _table_choice(config, tables, issues):
+def _matching_tables(tables, requested):
+    exact = [table for table in tables if table["name"] == requested]
+    if exact:
+        return exact
+    return [table for table in tables if table["name"].endswith("#" + str(requested))]
+
+
+def _table_choice(config, tables, issues, notes=None):
     requested = config.get("table") or config.get("table_name") or config.get("source_table")
     if requested:
-        matches = [table for table in tables if table["name"] == requested or table["name"].endswith("#" + str(requested))]
+        matches = _matching_tables(tables, requested)
         if len(matches) != 1:
             issues.append({"field": "table", "reason": "requested table is absent or ambiguous: %s" % requested})
             return None
@@ -92,23 +129,40 @@ def _table_choice(config, tables, issues):
         elif isinstance(value, list):
             requested_columns.extend(str(item) for item in value)
     ranked = []
+    unique_requested_columns = list(dict.fromkeys(requested_columns))
     for table in tables:
         counts = _numeric_counts(table)
         score = sum(1 for count in counts.values() if count)
         if score and table["rows"]:
-            matched = sum(1 for column in requested_columns if _exact_column(table["columns"], column))
+            matched = sum(1 for column in unique_requested_columns if _exact_column(table["columns"], column))
             embedded_priority = 1 if table.get("embedded") else 0
             ranked.append((matched, embedded_priority, score, len(table["rows"]), table))
     if not ranked:
         issues.append({"field": "source_data", "reason": "no table with numeric values was found in supplied materials"})
         return None
     if requested_columns:
+        unique_requested = set(unique_requested_columns)
+        full_matches = [item for item in ranked if item[0] == len(unique_requested)]
+        if len(full_matches) > 1:
+            # A draft is useful for review, but it is not source_direct truth.
+            chosen = sorted(full_matches, key=lambda item: (item[4]["name"], item[4].get("file", "")))[0]
+            names = sorted(item[4]["name"] for item in full_matches)
+            issues.append({
+                "field": "table", "reason": "multiple tables fully match the requested columns; deterministic draft selected %s; explicit table selection is required" % chosen[4]["name"],
+                "candidates": names, "selected": chosen[4]["name"], "blocking": False,
+                "review_required": True, "note": "review_required"
+            })
+            if notes is not None:
+                notes.append("review_required: multiple tables fully match; %s is a deterministic draft, not confirmed table selection." % chosen[4]["name"])
+            return chosen[4]
+        if len(full_matches) == 1:
+            return full_matches[0][4]
         best_match = max(item[0] for item in ranked)
         finalists = [item for item in ranked if item[0] == best_match]
         if best_match == 0:
             issues.append({"field": "source_data", "reason": "none of the candidate tables contains the explicitly requested columns"})
             return None
-        if len(finalists) > 1 and best_match < len(set(requested_columns)):
+        if len(finalists) > 1:
             issues.append({"field": "source_data", "reason": "multiple candidate tables match only part of the requested column set; specify table explicitly"})
             return None
         ranked = finalists
@@ -118,78 +172,141 @@ def _table_choice(config, tables, issues):
 
 def _task_error_type(task_text):
     text = (task_text or "").lower()
-    for token, error_type in (("sem", "SEM"), ("standard error", "SEM"), ("s.e.m.", "SEM"), ("sd", "SD"), ("standard deviation", "SD"), ("95% ci", "CI95"), ("ci95", "CI95")):
-        if token in text:
+    patterns = (
+        (r"\bstandard\s+error(?:\s+of\s+(?:the\s+)?mean)?\b|\bs\s*\.?\s*e\s*\.?\s*m\s*\.?\b", "SEM"),
+        (r"\bstandard\s+deviation\b|\bs\s*\.?\s*d\s*\.?\b", "SD"),
+        (r"\b95\s*%\s*(?:confidence\s+interval|ci)\b|\bci\s*[-_ ]?95\b", "CI95"),
+        (r"\b90\s*%\s*(?:confidence\s+interval|ci)\b|\bci\s*[-_ ]?90\b", "CI90"),
+        (r"\b99\s*%\s*(?:confidence\s+interval|ci)\b|\bci\s*[-_ ]?99\b", "CI99")
+    )
+    for pattern, error_type in patterns:
+        if re.search(pattern, text):
             return error_type
     return None
 
 
 def _error_type(value):
-    if not value:
+    if value in (None, ""):
         return None
-    return ERROR_NAMES.get(str(value).strip().lower(), str(value).strip().upper())
+    cleaned = _error_name(value)
+    if cleaned == "none":
+        return "NONE"
+    return ERROR_NAMES.get(cleaned, str(value).strip().upper())
 
 
-def _error_column(columns, y_column, requested=None):
-    explicit = _exact_column(columns, requested)
-    if explicit:
-        return explicit
-    candidates = []
-    for column in columns:
-        cleaned = _clean_name(column)
-        if cleaned in ERROR_COLUMN_NAMES:
-            candidates.append(column)
-        y_clean = _clean_name(y_column)
-        for token in ERROR_NAMES:
-            if cleaned in {y_clean + "_" + token, token + "_" + y_clean}:
-                return column
-    return candidates[0] if len(candidates) == 1 else None
-
-
-def _paired_error_owner(columns, candidate):
-    """Return the measurement column paired with a suffix/prefix error column."""
-    cleaned = _clean_name(candidate)
-    for token in ERROR_NAMES:
+def _error_header(column):
+    """Return (meaning, measurement-key, is_generic) for an error-like header."""
+    cleaned = _error_name(column)
+    if cleaned in _ERROR_TOKEN_NAMES:
+        return _ERROR_TOKEN_NAMES[cleaned], None, True
+    for token in sorted(_ERROR_TOKEN_NAMES, key=len, reverse=True):
         base = None
         if cleaned.endswith("_" + token):
             base = cleaned[:-(len(token) + 1)]
         elif cleaned.startswith(token + "_"):
             base = cleaned[len(token) + 1:]
         if base:
-            matches = [column for column in columns if column != candidate and _clean_name(column) == base]
-            if len(matches) == 1:
-                return matches[0]
-    return None
+            return _ERROR_TOKEN_NAMES[token], base, False
+    return None, None, False
+
+
+def _paired_error_owner(columns, candidate):
+    meaning, base, generic = _error_header(candidate)
+    if generic or not base:
+        return None
+    matches = [column for column in columns if column != candidate and _error_name(column) == base]
+    return matches[0] if len(matches) == 1 else None
 
 
 def _column_error_type(column):
-    if not column:
-        return None
-    cleaned = _clean_name(column)
-    direct = ERROR_NAMES.get(cleaned)
-    if direct:
-        return direct
-    for token, meaning in ERROR_NAMES.items():
-        if cleaned.endswith("_" + token) or cleaned.startswith(token + "_"):
-            return meaning
-    return None
+    return _error_header(column)[0] if column else None
 
 
-def _n_column(columns, requested=None):
-    explicit = _exact_column(columns, requested)
+def _resolve_error_columns(columns, y_columns, requested, issues, notes):
+    """Resolve measurement-specific errors without ambiguous implicit sharing."""
+    assignments = {column: {"column": None, "type": None, "mode": None} for column in y_columns}
+    explicit = requested not in (None, "")
     if explicit:
+        resolved = _exact_column(columns, requested)
+        if not resolved:
+            issues.append({"field": "error_column", "reason": "explicitly requested error column not found: %s; no fallback error column was selected" % requested, "blocking": True})
+            return assignments
+        meaning, measurement, generic = _error_header(resolved)
+        if len(y_columns) > 1 and not generic:
+            issues.append({"field": "error_column", "reason": "explicitly requested error column %s is paired to one measurement and cannot be shared by multiple y columns" % resolved, "blocking": True})
+            for y_column in y_columns:
+                if _error_name(y_column) == measurement:
+                    assignments[y_column] = {"column": resolved, "type": meaning, "mode": "explicit"}
+            return assignments
+        mode = "explicit_shared" if len(y_columns) > 1 else "explicit"
+        for y_column in y_columns:
+            assignments[y_column] = {"column": resolved, "type": meaning, "mode": mode}
+        if mode == "explicit_shared":
+            notes.append("Error column %s is explicitly shared by multiple measurements (explicit_shared)." % resolved)
+        return assignments
+
+    generic_candidates = [column for column in columns if _error_header(column)[2]]
+    for y_column in y_columns:
+        paired = [column for column in columns if _paired_error_owner(columns, column) == y_column]
+        if len(paired) == 1:
+            selected = paired[0]
+            assignments[y_column] = {"column": selected, "type": _column_error_type(selected), "mode": "inferred_paired"}
+        elif len(paired) > 1:
+            issues.append({"field": "error_column", "reason": "multiple paired error columns match %s; error left unassigned for review" % y_column, "candidates": sorted(paired), "blocking": False, "review_required": True})
+
+    unresolved = [column for column in y_columns if not assignments[column]["column"]]
+    if len(generic_candidates) == 1 and unresolved:
+        generic = generic_candidates[0]
+        if len(y_columns) == 1:
+            assignments[unresolved[0]] = {"column": generic, "type": _column_error_type(generic), "mode": "inferred_generic"}
+        else:
+            issues.append({
+                "field": "error_column", "reason": "inferred generic error column %s cannot be reused silently for multiple measurements; ambiguous error left unassigned" % generic,
+                "column": generic, "measurements": unresolved, "blocking": False,
+                "review_required": True, "note": "review_required"
+            })
+            notes.append("review_required: generic error column %s was not assigned to multiple measurements; specify error_column explicitly for explicit_shared use." % generic)
+    elif len(generic_candidates) > 1 and unresolved:
+        issues.append({"field": "error_column", "reason": "multiple generic error columns are ambiguous; no inferred generic error was assigned", "candidates": sorted(generic_candidates), "blocking": False, "review_required": True})
+    for y_column, assignment in assignments.items():
+        if assignment["column"] and assignment["type"] is None:
+            issues.append({"field": "error_type", "reason": "error column %s has unknown meaning; series error_type left unspecified for review" % assignment["column"], "blocking": False, "review_required": True})
+    return assignments
+
+
+def _n_column(columns, requested=None, issues=None):
+    if requested not in (None, ""):
+        explicit = _exact_column(columns, requested)
+        if not explicit and issues is not None:
+            issues.append({"field": "n_column", "reason": "explicitly requested n column not found: %s; no fallback n column was selected" % requested, "blocking": True})
         return explicit
     return next((column for column in columns if _clean_name(column) in {"n", "sample_size", "samplesize", "replicates"}), None)
 
 
-def _significance_column(columns, requested=None):
-    explicit = _exact_column(columns, requested)
-    if explicit:
+def _significance_column(columns, requested=None, issues=None):
+    if requested not in (None, ""):
+        explicit = _exact_column(columns, requested)
+        if not explicit and issues is not None:
+            issues.append({"field": "significance_column", "reason": "explicitly requested significance column not found: %s; no fallback significance column was selected" % requested, "blocking": True})
         return explicit
     return next((column for column in columns if _clean_name(column) in {"significance", "sig", "stars", "significance_mark"}), None)
 
 
-def _row_source(table, row, y_column, x_column=None, error_column=None, n_column=None, significance_column=None):
+def _parse_n(value):
+    """Strict positive integer parser: no truncation, and bool is never n."""
+    if isinstance(value, bool) or value is None:
+        return None
+    if isinstance(value, int):
+        return value if value > 0 else None
+    if isinstance(value, float):
+        return int(value) if math.isfinite(value) and value > 0 and value.is_integer() else None
+    if isinstance(value, str) and re.fullmatch(r"\+?[0-9]+", value.strip()):
+        parsed = int(value.strip())
+        return parsed if parsed > 0 else None
+    return None
+
+
+def _row_source(table, row, y_column, x_column=None, error_column=None, n_column=None, significance_column=None, error_mode=None):
     values = row["values"]
     source = {
         "table": table["name"], "file": table["file"], "column": y_column,
@@ -199,6 +316,8 @@ def _row_source(table, row, y_column, x_column=None, error_column=None, n_column
         source.update({"x_column": x_column, "x_raw": values.get(x_column)})
     if error_column:
         source.update({"error_column": error_column, "error_raw": values.get(error_column)})
+        if error_mode:
+            source["error_sharing"] = error_mode
     if n_column:
         source.update({"n_column": n_column, "n_raw": values.get(n_column)})
     if significance_column:
@@ -244,7 +363,7 @@ def infer_spec(case, tables, task_text):
     if isinstance(config.get("edit"), dict):
         return {"case_id": case_id, "edit": config["edit"], "panels": config.get("panels", []), "review_status": "source_direct"}, issues, notes
 
-    table = _table_choice(config, tables, issues)
+    table = _table_choice(config, tables, issues, notes)
     if table is None:
         return {"case_id": case_id, "panels": [], "review_status": "blocked"}, issues, notes
     columns = table["columns"]
@@ -252,7 +371,8 @@ def infer_spec(case, tables, task_text):
     numeric_columns = [column for column in columns if counts[column]]
     categorical_columns = [column for column in columns if not counts[column] and any(row["values"].get(column) not in (None, "") for row in table["rows"])]
     requested_type = _chart_type(config.get("chart_type") or config.get("type")) or _task_chart_type(task_text)
-    review = "source_direct" if requested_type else "inferred_requires_confirmation"
+    table_review = any(issue.get("field") == "table" and issue.get("review_required") for issue in issues)
+    review = "inferred_requires_confirmation" if table_review or not requested_type else "source_direct"
     chart_type = requested_type or ("bar" if categorical_columns else "scatter")
     if not requested_type:
         notes.append("Chart type inferred from column types; rerun with --spec to confirm.")
@@ -267,41 +387,51 @@ def infer_spec(case, tables, task_text):
         issues.append({"field": "series_column", "reason": "requested grouping column not found: %s" % group_requested})
 
     excluded = {column for column in (group_column,) if column}
-    n_col_guess = _n_column(columns, config.get("n_column"))
-    sig_col_guess = _significance_column(columns, config.get("significance_column"))
+    n_col_guess = _n_column(columns, config.get("n_column"), issues)
+    sig_col_guess = _significance_column(columns, config.get("significance_column"), issues)
     if n_col_guess:
         excluded.add(n_col_guess)
     if sig_col_guess:
         excluded.add(sig_col_guess)
+    error_like = {column for column in columns if _error_header(column)[2] or _paired_error_owner(columns, column)}
+    if chart_type == "heatmap" and config.get("error_column") not in (None, "") and not _exact_column(columns, config.get("error_column")):
+        issues.append({"field": "error_column", "reason": "explicitly requested error column not found: %s; no fallback error column was selected" % config.get("error_column"), "blocking": True})
     if chart_type == "heatmap":
         category_candidates = [column for column in categorical_columns if column not in excluded]
         x_column = x_column or (category_candidates[0] if category_candidates else None)
-        color_column = _exact_column(columns, config.get("color_column") or config.get("column_column"))
+        color_requested = config.get("color_column") or config.get("column_column")
+        color_column = _exact_column(columns, color_requested)
+        if color_requested and not color_column:
+            issues.append({"field": "color_column", "reason": "requested heatmap grouping column not found: %s" % color_requested})
         color_column = color_column or next((column for column in category_candidates if column != x_column), None)
-        value_column = _exact_column(columns, config.get("y_column") or config.get("value_column")) or next((column for column in numeric_columns if column not in {n_col_guess}), None)
+        value_column = _exact_column(columns, config.get("y_column") or config.get("value_column")) or next((column for column in numeric_columns if column not in excluded and column not in error_like), None)
         if not x_column or not color_column or not value_column:
             issues.append({"field": "heatmap_mapping", "reason": "heatmap requires two categorical columns and one numeric value column; use an explicit spec"})
             return {"case_id": case_id, "panels": [], "review_status": "blocked"}, issues, notes
         rows_by_group = OrderedDict()
         for row in table["rows"]:
-            group = quote_cell(row["values"].get(color_column))
+            group_raw = row["values"].get(color_column)
             y = as_float(row["values"].get(value_column))
             if y is None or not math.isfinite(y):
                 report_omitted(table, row, value_column)
                 continue
-            rows_by_group.setdefault(group, []).append({"x": row["values"].get(x_column), "y": y, "source": dict(_row_source(table, row, value_column, x_column), series_column=color_column, series_raw=row["values"].get(color_column))})
-        series = [{"name": name, "rows": rows} for name, rows in rows_by_group.items()]
+            identity = {"series_column": color_column, "series_raw": group_raw, "value_column": value_column, "multi_measurement": False}
+            key = _identity_key(identity)
+            source = dict(_row_source(table, row, value_column, x_column), series_column=color_column, series_raw=group_raw)
+            rows_by_group.setdefault(key, {"name": quote_cell(group_raw), "identity": identity, "rows": []})["rows"].append({"x": row["values"].get(x_column), "y": y, "source": source})
+        series = [{"name": item["name"], "group_identity": item["identity"], "rows": item["rows"]} for item in rows_by_group.values()]
         panel = _base_panel(config, chart_type, case_id)
-        panel.update({"x_label": panel["x_label"] or x_column, "y_label": panel["y_label"] or color_column, "series": series, "color_label": value_column})
+        panel.update({"x_label": panel["x_label"] or x_column, "y_label": panel["y_label"] or color_column, "series": series, "series_column": color_column, "color_label": value_column})
         return {"case_id": case_id, "title": config.get("title", ""), "caption": config.get("caption", ""), "panels": [panel], "style": config.get("style", {}), "review_status": review, "inference": {"assumptions": notes, "table": table["name"]}}, issues, notes
 
+    excluded.update(error_like)
     if not x_column:
         if chart_type == "scatter":
             x_column = _exact_column(columns, config.get("x_column")) or next((column for column in numeric_columns if column not in excluded), None)
         else:
             x_column = next((column for column in categorical_columns if column not in excluded), None)
-            if x_column is None and numeric_columns:
-                x_column = numeric_columns[0]
+            if x_column is None:
+                x_column = next((column for column in numeric_columns if column not in excluded), None)
     excluded.add(x_column)
     y_requested = config.get("y_columns") or config.get("value_columns")
     if isinstance(y_requested, str):
@@ -319,94 +449,82 @@ def infer_spec(case, tables, task_text):
         elif chart_type == "scatter" and x_column in numeric_columns:
             y_columns = [column for column in numeric_columns if column != x_column and column not in excluded][:1]
         else:
-            y_columns = []
-            for column in numeric_columns:
-                if column in excluded or _error_column(columns, column) == column or column == n_col_guess or _paired_error_owner(columns, column):
-                    continue
-                if _clean_name(column) in ERROR_COLUMN_NAMES:
-                    continue
-                y_columns.append(column)
+            y_columns = [column for column in numeric_columns if column not in excluded]
     if not y_columns:
         issues.append({"field": "y_columns", "reason": "no usable numeric y column could be identified"})
         return {"case_id": case_id, "panels": [], "review_status": "blocked"}, issues, notes
 
-    error_columns_by_y = {column: _error_column(columns, column, config.get("error_column")) for column in y_columns}
-    error_owners = {}
-    for y_column, error_column in error_columns_by_y.items():
-        if error_column:
-            error_owners.setdefault(error_column, []).append(y_column)
-    shared_error_columns = {column: owners for column, owners in error_owners.items() if len(owners) > 1}
-    if shared_error_columns:
-        issues.append({
-            "field": "error_column",
-            "reason": "one error column is ambiguously shared by multiple measurement columns; provide uniquely paired error columns or explicit per-series source bindings",
-            "details": shared_error_columns, "blocking": True
-        })
-    declared_error_types = {_column_error_type(column) for column in error_columns_by_y.values() if column}
-
+    error_assignments = _resolve_error_columns(columns, y_columns, config.get("error_column"), issues, notes)
+    requested_error_type = _error_type(config.get("error_type"))
+    task_error_type = _task_error_type(task_text)
     numeric_x_required = chart_type == "scatter" or (chart_type == "line" and x_column in numeric_columns)
     grouped = OrderedDict()
-    if group_column:
-        for y_column in y_columns:
-            error_col = error_columns_by_y[y_column]
-            n_col = _n_column(columns, config.get("n_column"))
-            sig_col = _significance_column(columns, config.get("significance_column"))
-            for row in table["rows"]:
-                x_value = as_float(row["values"].get(x_column))
-                if numeric_x_required and (x_value is None or not math.isfinite(x_value)):
-                    report_omitted(table, row, x_column, "selected numeric x")
-                    continue
-                y = as_float(row["values"].get(y_column))
-                if y is None or not math.isfinite(y):
-                    report_omitted(table, row, y_column)
-                    continue
-                group_name = "%s | %s" % (quote_cell(row["values"].get(group_column)), y_column) if len(y_columns) > 1 else quote_cell(row["values"].get(group_column))
-                item = {
-                    "x": row["values"].get(x_column), "y": y,
-                    "err": as_float(row["values"].get(error_col)) if error_col else None,
-                    "n": int(as_float(row["values"].get(n_col))) if n_col and as_float(row["values"].get(n_col)) is not None else None,
-                    "significance": quote_cell(row["values"].get(sig_col)) if sig_col and row["values"].get(sig_col) is not None else None,
-                    "source": dict(_row_source(table, row, y_column, x_column, error_col, n_col, sig_col), series_column=group_column, series_raw=row["values"].get(group_column))
-                }
-                grouped.setdefault((group_name, error_col, n_col, sig_col), []).append(item)
-    else:
-        for y_column in y_columns:
-            error_col = error_columns_by_y[y_column]
-            n_col = _n_column(columns, config.get("n_column"))
-            sig_col = _significance_column(columns, config.get("significance_column"))
-            rows = []
-            for row in table["rows"]:
-                x_value = as_float(row["values"].get(x_column))
-                if numeric_x_required and (x_value is None or not math.isfinite(x_value)):
-                    report_omitted(table, row, x_column, "selected numeric x")
-                    continue
-                y = as_float(row["values"].get(y_column))
-                if y is None or not math.isfinite(y):
-                    report_omitted(table, row, y_column)
-                    continue
-                item = {"x": row["values"].get(x_column), "y": y, "source": _row_source(table, row, y_column, x_column, error_col, n_col, sig_col)}
-                if error_col:
-                    item["err"] = as_float(row["values"].get(error_col))
-                if n_col and as_float(row["values"].get(n_col)) is not None:
-                    item["n"] = int(as_float(row["values"].get(n_col)))
-                if sig_col and row["values"].get(sig_col) is not None:
-                    item["significance"] = quote_cell(row["values"].get(sig_col))
-                rows.append(item)
-            grouped[(y_column, error_col, n_col, sig_col)] = rows
+    for y_column in y_columns:
+        assignment = error_assignments[y_column]
+        error_col = assignment["column"]
+        n_col = n_col_guess
+        sig_col = sig_col_guess
+        for row in table["rows"]:
+            x_value = as_float(row["values"].get(x_column))
+            if numeric_x_required and (x_value is None or not math.isfinite(x_value)):
+                report_omitted(table, row, x_column, "selected numeric x")
+                continue
+            y = as_float(row["values"].get(y_column))
+            if y is None or not math.isfinite(y):
+                report_omitted(table, row, y_column)
+                continue
+            if group_column:
+                group_raw = row["values"].get(group_column)
+                name = "%s | %s" % (quote_cell(group_raw), y_column) if len(y_columns) > 1 else quote_cell(group_raw)
+                identity = {"series_column": group_column, "series_raw": group_raw, "value_column": y_column, "multi_measurement": len(y_columns) > 1}
+            else:
+                group_raw = None
+                name = y_column
+                identity = None
+            key = (_identity_key(identity) if identity is not None else _identity_key({"value_column": y_column}), error_col, n_col, sig_col)
+            bucket = grouped.setdefault(key, {"name": name, "identity": identity, "rows": [], "assignment": assignment})
+            source = _row_source(table, row, y_column, x_column, error_col, n_col, sig_col, assignment["mode"])
+            if group_column:
+                source.update({"series_column": group_column, "series_raw": group_raw})
+            item = {"x": row["values"].get(x_column), "y": y, "source": source}
+            if error_col or group_column:
+                item["err"] = as_float(row["values"].get(error_col)) if error_col else None
+            if n_col or group_column:
+                item["n"] = None
+            if n_col:
+                raw_n = row["values"].get(n_col)
+                parsed_n = _parse_n(raw_n)
+                item["n"] = parsed_n
+                if raw_n not in (None, "") and parsed_n is None:
+                    issues.append({"field": "source_data.%s.row%s.%s" % (table["name"], row["row"], n_col), "reason": "sample size must be a strictly positive integer; no truncation or boolean coercion was applied", "raw_value": raw_n, "blocking": False})
+            if sig_col and row["values"].get(sig_col) is not None:
+                item["significance"] = quote_cell(row["values"].get(sig_col))
+            elif group_column:
+                item["significance"] = None
+            bucket["rows"].append(item)
     series = []
-    for (name, error_col, n_col, sig_col), rows in grouped.items():
-        entry = {"name": name, "rows": rows}
+    for bucket in grouped.values():
+        assignment = bucket["assignment"]
+        entry = {"name": bucket["name"], "rows": bucket["rows"]}
+        if bucket["identity"] is not None:
+            entry["group_identity"] = bucket["identity"]
+        series_type = requested_error_type or assignment["type"] or task_error_type
+        if series_type and series_type != "NONE":
+            entry["error_type"] = series_type
+        if assignment["mode"]:
+            entry["error_sharing"] = assignment["mode"]
         series.append(entry)
-    error_type = _error_type(config.get("error_type")) or _task_error_type(task_text)
-    if not error_type and len(declared_error_types) == 1:
-        error_type = next(iter(declared_error_types))
-    elif not error_type and len(declared_error_types) > 1:
-        issues.append({"field": "error_type", "reason": "measurement columns declare different error meanings; provide explicit per-series error semantics", "types": sorted(declared_error_types), "blocking": True})
+    known_types = {entry.get("error_type") for entry in series if entry.get("error_type")}
+    panel_error_type = requested_error_type
+    if not panel_error_type and len(known_types) == 1 and all(entry.get("error_type") in known_types for entry in series):
+        panel_error_type = next(iter(known_types))
+    if not panel_error_type and not known_types:
+        panel_error_type = task_error_type
     panel = _base_panel(config, chart_type, case_id)
     panel.update({
         "x_label": panel["x_label"] or x_column,
         "y_label": panel["y_label"] or (y_columns[0] if len(y_columns) == 1 else "Value"),
-        "series": series, "series_column": group_column, "error_type": error_type, "aggregate": config.get("aggregate"),
+        "series": series, "series_column": group_column, "error_type": panel_error_type, "aggregate": config.get("aggregate"),
         "box_method": config.get("box_method"), "significance_meaning": config.get("significance_meaning"),
         "x_scale": config.get("x_scale", "linear"), "y_scale": config.get("y_scale", "linear")
     })
@@ -443,65 +561,131 @@ def prepare_spec(raw_spec, case_id, confirmed=False):
 def _append_transformation(source, transformation):
     result = dict(source or {})
     chain = list(result.get("transformation_chain") or [])
-    if result.get("transformation") and (not chain or chain[-1] != result["transformation"]):
-        chain.append(result["transformation"])
-    chain.append(transformation)
+    current = result.get("transformation")
+    if current and (not chain or chain[-1] != current):
+        chain.append(current)
+    if not chain or chain[-1] != transformation:
+        chain.append(transformation)
     result["transformation"] = transformation
     result["transformation_chain"] = chain
     return result
 
 
+def _affine_unit_declaration(transform):
+    """Canonicalize optional unit metadata without using it as a numeric operand."""
+    if not isinstance(transform, dict):
+        return {}
+    declaration = {}
+    input_unit = transform.get("input_unit", transform.get("source_unit"))
+    output_unit = transform.get("output_unit", transform.get("target_unit"))
+    if input_unit not in (None, ""):
+        declaration["input_unit"] = str(input_unit)
+    if output_unit not in (None, ""):
+        declaration["output_unit"] = str(output_unit)
+    return declaration
+
+
+def _summary_source(base_source, valid, operation, excluded=None):
+    source = dict(base_source or {})
+    for key in _SUMMARY_LINKED_FIELDS:
+        source.pop(key, None)
+    source["raw_value"] = [row.get("source", {}).get("raw_value") for row, _ in valid]
+    source["operands"] = [row.get("source", {}) for row, _ in valid]
+    if excluded:
+        source["excluded_operands"] = excluded
+    else:
+        source.pop("excluded_operands", None)
+    return source
+
+
+def _exclusion_record(row, quantity):
+    return {"source": row.get("source", {}), "raw_value": row.get("y"), "reason": "%s excluded because y is missing, non-numeric, or non-finite" % quantity}
+
+
 def _aggregate_rows(panel, issues):
     aggregation = panel.get("aggregate")
-    if not aggregation:
+    if aggregation is None:
+        return
+    if not isinstance(aggregation, dict):
+        issues.append({"field": "panels.%s.aggregate" % panel.get("panel_id"), "reason": "aggregate declaration must be an object", "blocking": True})
         return
     statistic = str(aggregation.get("statistic", "mean")).lower()
     if statistic not in {"mean", "median"}:
-        issues.append({"field": "aggregate.statistic", "reason": "unsupported aggregate statistic: %s" % statistic})
+        issues.append({"field": "panels.%s.aggregate.statistic" % panel.get("panel_id"), "reason": "unsupported aggregate statistic: %s" % statistic, "blocking": True})
         return
-    error_request = aggregation.get("error_type") if "error_type" in aggregation else panel.get("error_type")
-    error_type = _error_type(error_request)
-    if error_type == "NONE":
-        error_type = None
-    if error_request and error_type not in {"SD", "SEM"}:
-        issues.append({"field": "aggregate.error_type", "reason": "aggregate error type %s is not supported without supplied interval bounds; use raw/source-provided CI bounds instead" % error_type, "blocking": True})
-        return
+    applied_types = []
     for series in panel.get("series", []):
+        derived_rows = [row for row in series.get("rows", []) if isinstance(row.get("source"), dict) and (row["source"].get("transformation") or {}).get("operation") in {"mean", "median"} and "operands" in row["source"]]
+        if derived_rows:
+            if len(derived_rows) != len(series.get("rows", [])):
+                issues.append({"field": "panels.%s.%s.aggregate" % (panel.get("panel_id"), series.get("name")), "reason": "cannot mix derived aggregate rows and raw replicates in one aggregation pass", "blocking": True})
+                continue
+            for row in derived_rows:
+                applied_types.append(_error_type((row["source"].get("transformation") or {}).get("error")))
+            continue
+        error_request = aggregation.get("error_type") if "error_type" in aggregation else (series.get("error_type") or panel.get("error_type"))
+        error_type = _error_type(error_request)
+        if error_type == "NONE":
+            error_type = None
+        if error_request and error_type not in {"SD", "SEM"}:
+            issues.append({"field": "panels.%s.%s.aggregate.error_type" % (panel.get("panel_id"), series.get("name")), "reason": "aggregate error type %s is not supported without supplied interval bounds; use raw/source-provided CI bounds instead" % error_type, "blocking": True})
+            continue
+        applied_types.append(error_type)
         groups = OrderedDict()
         for row in series.get("rows", []):
-            groups.setdefault(json.dumps(row.get("x"), ensure_ascii=False, sort_keys=True), []).append(row)
+            groups.setdefault(_identity_key(row.get("x")), []).append(row)
         compiled = []
         for group_rows in groups.values():
             numeric = [(row, as_float(row.get("y"))) for row in group_rows]
+            excluded = []
             for row, value in numeric:
                 if value is None or not math.isfinite(value):
                     source = row.get("source", {})
+                    excluded.append(_exclusion_record(row, "aggregate replicate"))
                     issues.append({"field": "panels.%s.%s.aggregate" % (panel.get("panel_id"), series.get("name")), "reason": "replicate excluded from aggregate because y is missing, non-numeric, or non-finite", "table": source.get("table"), "file": source.get("file"), "column": source.get("column"), "row": source.get("row"), "raw_value": row.get("y"), "blocking": False})
             valid = [(row, value) for row, value in numeric if value is not None and math.isfinite(value)]
             if not valid:
                 continue
             values = [value for _, value in valid]
-            center = statistics.mean(values) if statistic == "mean" else statistics.median(values)
+            try:
+                center = statistics.mean(values) if statistic == "mean" else statistics.median(values)
+            except (ArithmeticError, ValueError) as exc:
+                issues.append({"field": "panels.%s.%s.aggregate.statistic" % (panel.get("panel_id"), series.get("name")), "reason": "aggregate center could not be computed: %s" % exc, "blocking": True})
+                continue
+            if not math.isfinite(center):
+                issues.append({"field": "panels.%s.%s.aggregate.statistic" % (panel.get("panel_id"), series.get("name")), "reason": "aggregate center must be finite", "blocking": True})
+                continue
             n = len(values)
             err = None
             if error_type in {"SD", "SEM"} and n < 2:
                 issues.append({"field": "panels.%s.%s.aggregate" % (panel.get("panel_id"), series.get("name")), "reason": "sample SD/SEM is undefined for n=1 at %s; no zero error bar was invented" % group_rows[0].get("x"), "blocking": True})
                 continue
             if error_type in {"SD", "SEM"}:
-                sd = statistics.stdev(values)
-                err = sd if error_type == "SD" else sd / math.sqrt(n)
+                try:
+                    sd = statistics.stdev(values)
+                    err = sd if error_type == "SD" else sd / math.sqrt(n)
+                except (ArithmeticError, ValueError) as exc:
+                    issues.append({"field": "panels.%s.%s.aggregate.error_type" % (panel.get("panel_id"), series.get("name")), "reason": "aggregate error could not be computed: %s" % exc, "blocking": True})
+                    continue
+                if not math.isfinite(err):
+                    issues.append({"field": "panels.%s.%s.aggregate.error_type" % (panel.get("panel_id"), series.get("name")), "reason": "aggregate SD/SEM must be finite", "blocking": True})
+                    continue
             base = dict(valid[0][0])
-            operands = [row.get("source", {}) for row, _ in valid]
+            base.pop("significance", None)
+            base.pop("box", None)
+            source = _summary_source(base.get("source", {}), valid, statistic, excluded)
             base.update({
-                "y": center, "err": err, "n": n,
-                "source": _append_transformation(dict(base.get("source", {}), raw_value=[row.get("source", {}).get("raw_value") for row, _ in valid], operands=operands),
-                                                 {"operation": statistic, "operand_count": n, "missing_excluded": len(numeric) - n, "error": error_type})
+                "x": valid[0][0].get("x"), "y": center, "err": err, "n": n,
+                "source": _append_transformation(source, {"operation": statistic, "operand_count": n, "missing_excluded": len(excluded), "error": error_type})
             })
             compiled.append(base)
         series["rows"] = compiled
         if error_type:
             series["error_type"] = error_type
-    panel["aggregation_applied"] = {"statistic": statistic, "error_type": error_type}
+        else:
+            series.pop("error_type", None)
+    unique_types = {_error_type(value) for value in applied_types}
+    panel["aggregation_applied"] = {"statistic": statistic, "error_type": next(iter(unique_types)) if len(unique_types) == 1 else None}
 
 
 def _box_rows(panel, issues):
@@ -512,18 +696,22 @@ def _box_rows(panel, issues):
         issues.append({"field": "panels.%s.box_method" % panel.get("panel_id"), "reason": "unsupported box method; supported method is %s" % SUPPORTED_BOX_METHOD, "blocking": True})
         return
     for series in panel.get("series", []):
-        if any(isinstance(row.get("box"), dict) for row in series.get("rows", [])):
-            issues.append({"field": "panels.%s.%s.box" % (panel.get("panel_id"), series.get("name")), "reason": "precomputed box statistics are not accepted without raw replicate operands; supply raw rows for deterministic recomputation", "blocking": True})
+        derived_rows = [row for row in series.get("rows", []) if isinstance(row.get("source"), dict) and (row["source"].get("transformation") or {}).get("operation") == "boxplot" and "operands" in row["source"]]
+        if derived_rows:
+            if len(derived_rows) != len(series.get("rows", [])):
+                issues.append({"field": "panels.%s.%s.box" % (panel.get("panel_id"), series.get("name")), "reason": "cannot mix derived box rows and raw replicates in one compilation pass", "blocking": True})
             continue
         groups = OrderedDict()
         for row in series.get("rows", []):
-            groups.setdefault(json.dumps(row.get("x"), ensure_ascii=False, sort_keys=True), []).append(row)
+            groups.setdefault(_identity_key(row.get("x")), []).append(row)
         compiled = []
         for group_rows in groups.values():
             box_operands = [(row, as_float(row.get("y"))) for row in group_rows]
+            excluded = []
             for row, value in box_operands:
                 if value is None or not math.isfinite(value):
                     source = row.get("source", {})
+                    excluded.append(_exclusion_record(row, "box replicate"))
                     issues.append({"field": "panels.%s.%s.box" % (panel.get("panel_id"), series.get("name")), "reason": "replicate excluded from box statistics because y is missing, non-numeric, or non-finite", "table": source.get("table"), "file": source.get("file"), "column": source.get("column"), "row": source.get("row"), "raw_value": row.get("y"), "blocking": False})
             valid = [(row, value) for row, value in box_operands if value is not None and math.isfinite(value)]
             values = [value for _, value in valid]
@@ -542,7 +730,13 @@ def _box_rows(panel, issues):
                 if value < low or value > high:
                     outliers.append({"value": value, "source": row.get("source", {})})
             base = dict(valid[0][0])
-            base.update({"box": {"q1": q1, "median": median, "q3": q3, "whisker_low": low, "whisker_high": high, "outliers": outliers}, "n": len(values), "source": _append_transformation(dict(base.get("source", {}), raw_value=[row.get("source", {}).get("raw_value") for row, _ in valid], operands=[row.get("source", {}) for row, _ in valid]), {"operation": "boxplot", "method": method, "n": len(values), "missing_excluded": len(box_operands) - len(valid)})})
+            base.pop("significance", None)
+            source = _summary_source(base.get("source", {}), valid, "boxplot", excluded)
+            base.update({
+                "x": valid[0][0].get("x"), "y": median, "err": None, "n": len(values),
+                "box": {"q1": q1, "median": median, "q3": q3, "whisker_low": low, "whisker_high": high, "outliers": outliers},
+                "source": _append_transformation(source, {"operation": "boxplot", "method": method, "operand_count": len(values), "n": len(values), "missing_excluded": len(excluded)})
+            })
             compiled.append(base)
         series["rows"] = compiled
     panel["box_method"] = method
@@ -552,22 +746,46 @@ def _apply_transforms(spec, issues):
     for panel in spec.get("panels", []):
         for series in panel.get("series", []):
             transform = series.get("transform") or panel.get("transform")
-            if not transform:
-                continue
-            factor = float(transform.get("scale", 1.0))
-            offset = float(transform.get("offset", 0.0))
-            if not math.isfinite(factor) or not math.isfinite(offset) or factor == 0:
-                issues.append({"field": "panels.%s.%s.transform" % (panel.get("panel_id"), series.get("name")), "reason": "affine scale must be finite and nonzero, offset must be finite", "blocking": True})
-                continue
-            for row in series.get("rows", []):
-                original = as_float(row.get("y"))
-                if original is None:
+            if transform:
+                label = "panels.%s.%s.transform" % (panel.get("panel_id"), series.get("name"))
+                if not isinstance(transform, dict):
+                    issues.append({"field": label, "reason": "affine transform must be an object", "blocking": True})
                     continue
-                original_error = as_float(row.get("err"))
-                row["y"] = original * factor + offset
-                if original_error is not None:
-                    row["err"] = original_error * abs(factor)
-                row["source"] = _append_transformation(row.get("source", {}), {"operation": "affine", "scale": factor, "offset": offset, "untransformed_value": original, "untransformed_error": original_error})
+                operation = transform.get("operation", "affine")
+                if operation != "affine":
+                    issues.append({"field": label + ".operation", "reason": "unknown transformation operation: %s" % operation, "blocking": True})
+                    continue
+                factor = as_float(transform.get("scale", 1.0))
+                offset = as_float(transform.get("offset", 0.0))
+                valid = True
+                if factor is None or factor == 0:
+                    issues.append({"field": label + ".scale", "reason": "affine scale must be a finite nonzero number", "raw_value": transform.get("scale", 1.0), "blocking": True})
+                    valid = False
+                if offset is None:
+                    issues.append({"field": label + ".offset", "reason": "affine offset must be a finite number", "raw_value": transform.get("offset", 0.0), "blocking": True})
+                    valid = False
+                if not valid:
+                    continue
+                for row in series.get("rows", []):
+                    original = as_float(row.get("y"))
+                    if original is None:
+                        continue
+                    original_error = as_float(row.get("err"))
+                    try:
+                        transformed = original * factor + offset
+                        transformed_error = original_error * abs(factor) if original_error is not None else None
+                    except (OverflowError, ValueError, TypeError):
+                        transformed = None
+                        transformed_error = None
+                    if transformed is None or not math.isfinite(transformed) or transformed_error is not None and not math.isfinite(transformed_error):
+                        issues.append({"field": label + ".scale", "reason": "affine parameters produce a non-finite value or error magnitude", "blocking": True})
+                        continue
+                    row["y"] = transformed
+                    if transformed_error is not None:
+                        row["err"] = transformed_error
+                    affine_record = {"operation": "affine", "scale": factor, "offset": offset, "untransformed_value": original, "untransformed_error": original_error}
+                    affine_record.update(_affine_unit_declaration(transform))
+                    row["source"] = _append_transformation(row.get("source", {}), affine_record)
         _aggregate_rows(panel, issues)
         _box_rows(panel, issues)
 
@@ -581,7 +799,7 @@ def _same_raw(left, right):
 
 def _close_number(left, right):
     left, right = as_float(left), as_float(right)
-    return left is not None and right is not None and math.isclose(left, right, rel_tol=1e-10, abs_tol=1e-12)
+    return left is not None and right is not None and math.isfinite(left) and math.isfinite(right) and math.isclose(left, right, rel_tol=1e-10, abs_tol=1e-12)
 
 
 def _apply_affine_chain(source, raw_value, error_magnitude=False):
@@ -590,61 +808,191 @@ def _apply_affine_chain(source, raw_value, error_magnitude=False):
         raise ValueError("a finite numeric operand is required")
     transformation = source.get("transformation") or {}
     chain = source.get("transformation_chain") or ([transformation] if transformation else [])
+    if not isinstance(chain, list):
+        raise ValueError("transformation_chain must be an array")
     for step in chain:
+        if not isinstance(step, dict):
+            raise ValueError("transformation steps must be objects")
         if step.get("operation") != "affine":
             raise ValueError("unsupported derived operation: %s" % step.get("operation"))
         factor, offset = as_float(step.get("scale", 1.0)), as_float(step.get("offset", 0.0))
-        if factor is None or offset is None or not math.isfinite(factor) or not math.isfinite(offset) or factor == 0:
-            raise ValueError("affine scale must be finite and nonzero; offset must be finite")
+        if factor is None or factor == 0:
+            raise ValueError("affine scale must be finite and nonzero")
+        if offset is None:
+            raise ValueError("affine offset must be finite")
         current = current * abs(factor) if error_magnitude else current * factor + offset
+        if not math.isfinite(current):
+            raise ValueError("affine result must be finite")
     return current
 
 
-def _validate_derived_row(row, label, issues):
-    """Recompute supported transformations instead of trusting their stated results."""
+def _same_source_locator(left, right):
+    if not isinstance(left, dict) or not isinstance(right, dict):
+        return False
+    for key in ("table", "column", "row"):
+        if quote_cell(left.get(key)) != quote_cell(right.get(key)):
+            return False
+    if left.get("file") is not None and right.get("file") is not None and left.get("file") != right.get("file"):
+        return False
+    return "raw_value" in left and "raw_value" in right and _same_raw(left.get("raw_value"), right.get("raw_value"))
+
+
+def _validate_excluded(source, transformation, label, issues):
+    excluded = source.get("excluded_operands", transformation.get("excluded_operands"))
+    declared_count = transformation.get("missing_excluded", 0)
+    if type(declared_count) is not int or declared_count < 0:
+        issues.append({"field": label + ".missing_excluded", "reason": "missing_excluded must be a nonnegative integer", "blocking": True})
+        return
+    if excluded is None:
+        if declared_count:
+            issues.append({"field": label + ".missing_excluded", "reason": "%d non-finite operands were excluded according to the preserved compiled diagnostic" % declared_count, "blocking": False})
+        return
+    if not isinstance(excluded, list) or len(excluded) != declared_count:
+        issues.append({"field": label + ".excluded_operands", "reason": "excluded operand diagnostics do not match missing_excluded", "blocking": True})
+        return
+    for index, item in enumerate(excluded, 1):
+        issues.append({"field": label + ".excluded_operands[%d]" % index, "reason": (item.get("reason") if isinstance(item, dict) else None) or "non-finite operand excluded from derived statistics", "raw_value": item.get("raw_value") if isinstance(item, dict) else None, "blocking": False})
+
+
+def _validate_derived_row(row, label, issues, numeric_chart=True):
+    """Recompute every declared result, including when compilation_status is compiled."""
     source = row.get("source") if isinstance(row.get("source"), dict) else {}
     transformation = source.get("transformation") or {}
+    if transformation and not isinstance(transformation, dict):
+        issues.append({"field": label + ".transformation", "reason": "transformation must be an object", "blocking": True})
+        return
     operation = transformation.get("operation")
+    if operation == "non_numeric_label_edit" and not numeric_chart:
+        return
+    chain = source.get("transformation_chain") or ([transformation] if transformation else [])
+    if not isinstance(chain, list) or any(not isinstance(step, dict) for step in chain):
+        issues.append({"field": label + ".transformation_chain", "reason": "transformation chain must be an array of objects", "blocking": True})
+        return
+    for step in chain:
+        step_operation = step.get("operation")
+        if step_operation not in _DERIVED_OPERATIONS or (step_operation == "non_numeric_label_edit" and numeric_chart):
+            issues.append({"field": label + ".transformation", "reason": "unknown or unsupported transformation operation: %s" % step_operation, "blocking": True})
+            return
+    operands_present = "operands" in source
     operands = source.get("operands")
-    if operation in {"mean", "median"} and isinstance(operands, list) and operands:
+    if operands_present and (not isinstance(operands, list) or not operands):
+        issues.append({"field": label + ".operands", "reason": "derived operands must be a nonempty array; operands-only output cannot bypass transformation verification", "blocking": True})
+        return
+    if operands_present and operation not in {"mean", "median", "boxplot"}:
+        issues.append({"field": label + ".transformation", "reason": "source operands require a declared mean, median, or boxplot operation; operands-only output is not accepted", "blocking": True})
+        return
+    if operation in {"mean", "median", "boxplot"} and not operands_present:
+        issues.append({"field": label + ".operands", "reason": "%s output requires explicit raw source operands" % operation, "blocking": True})
+        return
+    if operation and operation not in _DERIVED_OPERATIONS:
+        issues.append({"field": label + ".transformation", "reason": "unknown transformation operation: %s" % operation, "blocking": True})
+        return
+    if operation == "non_numeric_label_edit":
+        issues.append({"field": label + ".transformation", "reason": "non_numeric_label_edit is internal to SVG text editing and is not numeric chart data", "blocking": True})
+        return
+    if chain and (not operation or chain[-1].get("operation") != operation):
+        issues.append({"field": label + ".transformation_chain", "reason": "last transformation-chain step must equal the declared transformation", "blocking": True})
+        return
+    if not operands_present:
+        if operation == "affine":
+            try:
+                expected = _apply_affine_chain(source, source.get("raw_value"))
+            except (ValueError, TypeError, OverflowError) as exc:
+                issues.append({"field": label + ".transformation", "reason": "affine verification failed: %s" % exc, "blocking": True})
+                return
+            if not _close_number(row.get("y"), expected):
+                issues.append({"field": label + ".y", "reason": "plotted value differs from its declared affine transformation", "expected": expected, "actual": row.get("y"), "blocking": True})
+        return
+
+    values = []
+    for index, operand in enumerate(operands, 1):
+        if not isinstance(operand, dict):
+            issues.append({"field": label + ".operands[%d]" % index, "reason": "derived operand source must be an object", "blocking": True})
+            return
         try:
-            values = [_apply_affine_chain(operand, operand.get("raw_value")) if isinstance(operand, dict) else None for operand in operands]
-        except (ValueError, TypeError) as exc:
-            issues.append({"field": label + ".operands", "reason": "aggregate operand derivation could not be verified: %s" % exc, "blocking": True})
+            values.append(_apply_affine_chain(operand, operand.get("raw_value")))
+        except (ValueError, TypeError, OverflowError) as exc:
+            issues.append({"field": label + ".operands[%d]" % index, "reason": "operand derivation could not be verified: %s" % exc, "blocking": True})
             return
-        if any(value is None or not math.isfinite(value) for value in values):
-            issues.append({"field": label + ".operands", "reason": "aggregate operands must all be finite numeric values", "blocking": True})
-            return
+    prefix = chain[:-1]
+    if prefix:
+        if any(step.get("operation") != "affine" for step in prefix):
+            issues.append({"field": label + ".transformation_chain", "reason": "only affine steps may precede an aggregate/box summary", "blocking": True})
+        prefix_signature = [(step.get("operation"), as_float(step.get("scale", 1.0)), as_float(step.get("offset", 0.0))) for step in prefix]
+        for index, operand in enumerate(operands, 1):
+            operand_transformation = operand.get("transformation") or {}
+            operand_chain = operand.get("transformation_chain") or ([operand_transformation] if operand_transformation else [])
+            operand_signature = [(step.get("operation"), as_float(step.get("scale", 1.0)), as_float(step.get("offset", 0.0))) for step in operand_chain]
+            if operand_signature != prefix_signature:
+                issues.append({"field": label + ".transformation_chain", "reason": "summary affine prefix does not match the verified chain of operand %d" % index, "blocking": True})
+                break
+    expected_raw = [operand.get("raw_value") for operand in operands]
+    actual_raw = source.get("raw_value")
+    if not isinstance(actual_raw, list) or len(actual_raw) != len(expected_raw) or any(not _same_raw(actual, expected) for actual, expected in zip(actual_raw, expected_raw)):
+        issues.append({"field": label + ".raw_value", "reason": "derived raw_value array must exactly represent the declared source operands", "blocking": True})
+    n = len(values)
+    if type(row.get("n")) is not int or row.get("n") != n or type(transformation.get("operand_count")) is not int or transformation.get("operand_count") != n:
+        issues.append({"field": label + ".n", "reason": "declared sample size/operand_count differs from the verified operand count", "expected": n, "blocking": True})
+    _validate_excluded(source, transformation, label, issues)
+
+    if operation in {"mean", "median"}:
         expected = statistics.mean(values) if operation == "mean" else statistics.median(values)
         if not _close_number(row.get("y"), expected):
             issues.append({"field": label + ".y", "reason": "plotted value does not equal the recomputed %s of its source operands" % operation, "expected": expected, "actual": row.get("y"), "blocking": True})
-        if type(row.get("n")) is not int or row.get("n") != len(values) or transformation.get("operand_count") != len(values):
-            issues.append({"field": label + ".n", "reason": "declared aggregate sample size differs from the verified operand count", "expected": len(values), "blocking": True})
-        error_type = transformation.get("error")
+        error_type = _error_type(transformation.get("error"))
+        if error_type == "NONE":
+            error_type = None
         if error_type not in (None, "SD", "SEM"):
             issues.append({"field": label + ".err", "reason": "unsupported aggregate error declaration: %s" % error_type, "blocking": True})
             return
         expected_error = None
         if error_type in {"SD", "SEM"}:
-            if len(values) < 2:
+            if n < 2:
                 issues.append({"field": label + ".err", "reason": "sample SD/SEM cannot be recomputed for fewer than two operands", "blocking": True})
                 return
             expected_error = statistics.stdev(values)
             if error_type == "SEM":
-                expected_error /= math.sqrt(len(values))
+                expected_error /= math.sqrt(n)
         if expected_error is None:
             if row.get("err") is not None:
                 issues.append({"field": label + ".err", "reason": "an error bar was added without a supported aggregate error declaration", "blocking": True})
         elif not _close_number(row.get("err"), expected_error):
-            issues.append({"field": label + ".err", "reason": "error magnitude does not equal the recomputed %s of its source operands" % error_type, "expected": expected_error, "actual": row.get("err"), "blocking": True})
-    elif operation == "affine" and not operands:
-        try:
-            expected = _apply_affine_chain(source, source.get("raw_value"))
-        except (ValueError, TypeError) as exc:
-            issues.append({"field": label + ".transformation", "reason": "affine verification failed: %s" % exc, "blocking": True})
-            return
-        if not _close_number(row.get("y"), expected):
-            issues.append({"field": label + ".y", "reason": "plotted value differs from its declared affine transformation", "expected": expected, "actual": row.get("y"), "blocking": True})
+            issues.append({"field": label + ".err", "reason": "error magnitude does not equal the recomputed %s of all source operands" % error_type, "expected": expected_error, "actual": row.get("err"), "blocking": True})
+        if row.get("significance") is not None or any(key in source for key in _SUMMARY_LINKED_FIELDS):
+            issues.append({"field": label + ".source", "reason": "aggregate/box summary must not inherit replicate error, n, or significance fields", "blocking": True})
+        return
+
+    # Full Tukey/R7 verification, including each outlier value/source pair.
+    box = row.get("box")
+    if not isinstance(box, dict):
+        issues.append({"field": label + ".box", "reason": "boxplot operation requires complete box statistics", "blocking": True})
+        return
+    q1 = percentile_linear(values, 0.25)
+    median = percentile_linear(values, 0.5)
+    q3 = percentile_linear(values, 0.75)
+    iqr = q3 - q1
+    low = min((value for value in values if value >= q1 - 1.5 * iqr), default=min(values))
+    high = max((value for value in values if value <= q3 + 1.5 * iqr), default=max(values))
+    expected_scalars = {"q1": q1, "median": median, "q3": q3, "whisker_low": low, "whisker_high": high}
+    for field, expected in expected_scalars.items():
+        if not _close_number(box.get(field), expected):
+            issues.append({"field": label + ".box." + field, "reason": "box statistic does not equal deterministic Tukey/R7 recomputation", "expected": expected, "actual": box.get(field), "blocking": True})
+    if not _close_number(row.get("y"), median):
+        issues.append({"field": label + ".y", "reason": "box scalar y must be the recomputed median", "expected": median, "actual": row.get("y"), "blocking": True})
+    if row.get("err") is not None:
+        issues.append({"field": label + ".err", "reason": "box summary cannot inherit or display a replicate error bar", "blocking": True})
+    if row.get("significance") is not None or any(key in source for key in _SUMMARY_LINKED_FIELDS):
+        issues.append({"field": label + ".source", "reason": "aggregate/box summary must not inherit replicate error, n, or significance fields", "blocking": True})
+    if transformation.get("method") != SUPPORTED_BOX_METHOD or type(transformation.get("n")) is not int or transformation.get("n") != n:
+        issues.append({"field": label + ".transformation", "reason": "box method or n declaration differs from deterministic Tukey/R7 recomputation", "blocking": True})
+    expected_outliers = [(value, operand) for value, operand in zip(values, operands) if value < low or value > high]
+    actual_outliers = box.get("outliers")
+    if not isinstance(actual_outliers, list) or len(actual_outliers) != len(expected_outliers):
+        issues.append({"field": label + ".box.outliers", "reason": "box outlier list differs from deterministic recomputation", "expected": len(expected_outliers), "blocking": True})
+        return
+    for index, (actual, (expected_value, expected_source)) in enumerate(zip(actual_outliers, expected_outliers), 1):
+        if not isinstance(actual, dict) or not _close_number(actual.get("value"), expected_value) or not _same_source_locator(actual.get("source"), expected_source):
+            issues.append({"field": label + ".box.outliers[%d]" % index, "reason": "outlier value/source pair differs from its source operand", "blocking": True})
 
 
 def _manifest_source_text(entry):
@@ -687,7 +1035,7 @@ def validate_sources(spec, tables, manifest=None):
     evidence = []
     text_cache = {}
 
-    def validate_operand(source, label, normalized=None, series_name=None, panel_declares_group=False):
+    def validate_operand(source, label, normalized=None, series_name=None, panel_group=None, group_identity=None, alias_allowed=False):
         if not isinstance(source, dict):
             issues.append({"field": label, "reason": "source locator is not an object", "blocking": True})
             return
@@ -695,7 +1043,7 @@ def validate_sources(spec, tables, manifest=None):
         if required:
             issues.append({"field": label, "reason": "missing source fields: %s" % ", ".join(required), "blocking": True})
             return
-        matches = [table for table in tables if table["name"] == source.get("table") or table["name"].endswith("#" + str(source.get("table")))]
+        matches = _matching_tables(tables, source.get("table"))
         if len(matches) != 1:
             if not source.get("quote"):
                 issues.append({"field": label, "reason": "source table is absent or ambiguous: %s" % source.get("table"), "blocking": True})
@@ -726,7 +1074,11 @@ def validate_sources(spec, tables, manifest=None):
             evidence.append({"claim": label + " transcribed from a verified supplied source", "field": source.get("column"), "row": source.get("row"), "page": source.get("page"), "file": source.get("file"), "file_sha256": entry.get("sha256"), "quote": quote, "verification": method})
             return
         table = matches[0]
-        rows = [row for row in table["rows"] if int(row["row"]) == int(source.get("row", -1))]
+        try:
+            source_row = int(source.get("row", -1))
+            rows = [row for row in table["rows"] if int(row["row"]) == source_row]
+        except (TypeError, ValueError, OverflowError):
+            rows = []
         if not rows or source.get("column") not in rows[0]["values"]:
             issues.append({"field": label, "reason": "source row/column not found: %s row %s column %s" % (table["name"], source.get("row"), source.get("column")), "blocking": True})
             return
@@ -741,52 +1093,169 @@ def validate_sources(spec, tables, manifest=None):
                 column = source[column_key]
                 if column not in rows[0]["values"]:
                     issues.append({"field": label, "reason": "linked source column not found: %s" % column, "blocking": True})
-                elif raw_key in source and not _same_raw(rows[0]["values"][column], source[raw_key]):
-                    issues.append({"field": label, "reason": "linked raw value mismatch in column %s" % column, "blocking": True})
+                elif raw_key not in source or not _same_raw(rows[0]["values"][column], source[raw_key]):
+                    issues.append({"field": label, "reason": "linked raw value is absent or mismatched in column %s" % column, "blocking": True})
                 else:
                     linked_actual = rows[0]["values"][column]
                     evidence.append({"claim": "%s = %s" % (column, quote_cell(linked_actual)), "row": int(source["row"]), "field": column, "table": table["name"], "file": table["file"], "quote": quote_cell(linked_actual), "verification": "exact_linked_cell_match"})
+        if panel_group:
+            if not source.get("series_column") or "series_raw" not in source:
+                issues.append({"field": label + ".series", "reason": "declared grouped panel requires actual group-cell provenance for every row and derived operand", "blocking": True})
+            elif _exact_column([source.get("series_column")], panel_group) != source.get("series_column") and source.get("series_column") != panel_group:
+                issues.append({"field": label + ".series", "reason": "row group column differs from the panel's declared group source", "blocking": True})
+        if group_identity is not None:
+            if not isinstance(group_identity, dict):
+                issues.append({"field": label + ".series", "reason": "structured group_identity must be an object", "blocking": True})
+            else:
+                identity_matches = (
+                    source.get("series_column") == group_identity.get("series_column") and
+                    _identity_key(source.get("series_raw")) == _identity_key(group_identity.get("series_raw")) and
+                    source.get("column") == group_identity.get("value_column")
+                )
+                if not identity_matches:
+                    issues.append({"field": label + ".series", "reason": "row/operand does not match the series' structured group identity", "expected": group_identity, "blocking": True})
+                elif series_name is not None and not alias_allowed:
+                    expected_name = quote_cell(group_identity.get("series_raw"))
+                    if group_identity.get("multi_measurement"):
+                        expected_name += " | " + quote_cell(group_identity.get("value_column"))
+                    if quote_cell(series_name) != expected_name:
+                        issues.append({"field": label + ".series", "reason": "display name differs from structured group identity; set display_alias true for a deliberate alias", "expected": expected_name, "actual": series_name, "blocking": True})
         if normalized is not None:
-            comparisons = [("x", "x_raw", "x_column"), ("n", "n_raw", "n_column"), ("significance", "significance_raw", "significance_column")]
-            for field, raw_key, column_key in comparisons:
-                if source.get(column_key) and raw_key in source and normalized.get(field) is not None and not _same_raw(normalized.get(field), source.get(raw_key)):
-                    issues.append({"field": label + "." + field, "reason": "normalized field does not match linked source cell", "blocking": True})
+            if source.get("x_column") and "x_raw" in source and normalized.get("x") is not None and not _same_raw(normalized.get("x"), source.get("x_raw")):
+                issues.append({"field": label + ".x", "reason": "normalized field does not match linked source cell", "blocking": True})
+            if source.get("n_column"):
+                expected_n = _parse_n(source.get("n_raw"))
+                actual_n = normalized.get("n")
+                if source.get("n_raw") not in (None, "") and expected_n is None:
+                    issues.append({"field": label + ".n", "reason": "linked n cell is not a strict positive integer", "raw_value": source.get("n_raw"), "blocking": False})
+                if actual_n is not None and (type(actual_n) is not int or actual_n <= 0 or actual_n != expected_n):
+                    issues.append({"field": label + ".n", "reason": "normalized n does not match the strict positive integer in the linked source cell", "blocking": True})
+                elif actual_n is None and expected_n is not None:
+                    issues.append({"field": label + ".n", "reason": "valid linked sample size was not propagated", "blocking": True})
+            if source.get("significance_column") and "significance_raw" in source and normalized.get("significance") is not None and not _same_raw(normalized.get("significance"), source.get("significance_raw")):
+                issues.append({"field": label + ".significance", "reason": "normalized significance does not match linked source cell", "blocking": True})
             if source.get("error_column"):
                 expected_error = as_float(source.get("error_raw"))
                 if expected_error is None or not math.isfinite(expected_error) or normalized.get("err") is None:
                     issues.append({"field": label + ".err", "reason": "selected error cell is missing, non-numeric, non-finite, or was not propagated to an error bar", "raw_value": source.get("error_raw"), "blocking": False})
                 else:
-                    transform = source.get("transformation") or {}
-                    if transform.get("operation") == "affine":
-                        try:
+                    try:
+                        if (source.get("transformation") or {}).get("operation") == "affine":
                             expected_error = _apply_affine_chain(source, expected_error, error_magnitude=True)
-                        except (ValueError, TypeError) as exc:
-                            issues.append({"field": label + ".err", "reason": "error transformation could not be verified: %s" % exc, "blocking": True})
-                            expected_error = None
-                    if expected_error is not None and not _same_raw(normalized.get("err"), expected_error):
-                        issues.append({"field": label + ".err", "reason": "error magnitude does not match linked source cell and declared transformation", "blocking": True})
-            if source.get("series_column") and series_name is not None:
-                group = quote_cell(source.get("series_raw"))
-                allowed_names = {group, group + " | " + quote_cell(source.get("column"))}
-                if quote_cell(series_name) not in allowed_names:
-                    issues.append({"field": label + ".series", "reason": "series name does not match the linked group cell (and, when present, measurement column)", "allowed_names": sorted(allowed_names), "actual": quote_cell(series_name), "blocking": True})
-        if panel_declares_group and not source.get("series_column"):
-            issues.append({"field": label + ".series", "reason": "a declared grouped panel must bind every plotted row to its source group column", "blocking": True})
+                    except (ValueError, TypeError, OverflowError) as exc:
+                        issues.append({"field": label + ".err", "reason": "error transformation could not be verified: %s" % exc, "blocking": True})
+                        expected_error = None
+                    if expected_error is not None and not _close_number(normalized.get("err"), expected_error):
+                        issues.append({"field": label + ".err", "reason": "error magnitude does not match linked source cell and declared affine chain", "blocking": True})
 
     for panel in spec.get("panels", []):
+        panel_group = panel.get("series_column") or panel.get("group_by")
+        numeric_chart = bool(panel.get("chart_type"))
         for series in panel.get("series", []):
+            group_identity = series.get("group_identity")
+            alias_allowed = bool(series.get("display_alias") or series.get("name_is_alias") or spec.get("review_status") == "agent_confirmed")
+            seen_identities = set()
             for row_index, row in enumerate(series.get("rows", []), 1):
+                label = "panels.%s.%s.row%d" % (panel.get("panel_id"), series.get("name"), row_index)
                 source = row.get("source", {})
-                operands = source.get("operands")
-                if operands:
+                if not isinstance(source, dict):
+                    validate_operand(source, label)
+                    continue
+                operands_present = "operands" in source
+                operands = source.get("operands") if operands_present else None
+                if operands_present and isinstance(operands, list):
                     for op_index, operand in enumerate(operands, 1):
-                        validate_operand(operand, "panels.%s.%s.row%d.operand%d" % (panel.get("panel_id"), series.get("name"), row_index, op_index), panel_declares_group=bool(panel.get("series_column") or panel.get("group_by")))
-                else:
-                    validate_operand(source, "panels.%s.%s.row%d" % (panel.get("panel_id"), series.get("name"), row_index), normalized=row, series_name=series.get("name"), panel_declares_group=bool(panel.get("series_column") or panel.get("group_by")))
-                _validate_derived_row(row, "panels.%s.%s.row%d" % (panel.get("panel_id"), series.get("name"), row_index), issues)
-                if not operands and not source.get("transformation") and as_float(row.get("y")) is not None and not _same_raw(row.get("y"), source.get("raw_value")):
-                    issues.append({"field": "panels.%s.%s.row%d.y" % (panel.get("panel_id"), series.get("name"), row_index), "reason": "normalized y differs from source raw_value without a declared transformation", "blocking": True})
+                        validate_operand(operand, label + ".operand%d" % op_index, panel_group=panel_group, group_identity=group_identity)
+                        if isinstance(operand, dict) and operand.get("series_column"):
+                            seen_identities.add(_identity_key({"series_column": operand.get("series_column"), "series_raw": operand.get("series_raw"), "value_column": operand.get("column")}))
+                elif not operands_present:
+                    validate_operand(source, label, normalized=row, series_name=series.get("name"), panel_group=panel_group, group_identity=group_identity, alias_allowed=alias_allowed)
+                    if source.get("series_column"):
+                        seen_identities.add(_identity_key({"series_column": source.get("series_column"), "series_raw": source.get("series_raw"), "value_column": source.get("column")}))
+                excluded = source.get("excluded_operands") or []
+                if isinstance(excluded, list):
+                    for ex_index, item in enumerate(excluded, 1):
+                        excluded_source = item.get("source") if isinstance(item, dict) else None
+                        validate_operand(excluded_source, label + ".excluded%d" % ex_index, panel_group=panel_group, group_identity=group_identity)
+                        if isinstance(item, dict) and isinstance(excluded_source, dict):
+                            if "raw_value" not in item or not _same_raw(item.get("raw_value"), excluded_source.get("raw_value")):
+                                issues.append({"field": label + ".excluded%d" % ex_index, "reason": "excluded diagnostic value does not match its exact source operand", "blocking": True})
+                            try:
+                                excluded_value = _apply_affine_chain(excluded_source, excluded_source.get("raw_value"))
+                            except (ValueError, TypeError, OverflowError) as exc:
+                                if excluded_source.get("transformation"):
+                                    issues.append({"field": label + ".excluded%d.transformation" % ex_index, "reason": "excluded operand transformation is invalid: %s" % exc, "blocking": True})
+                            else:
+                                issues.append({"field": label + ".excluded%d" % ex_index, "reason": "finite numeric source operand cannot be omitted from derived statistics", "blocking": True})
+                if isinstance(row.get("box"), dict):
+                    for out_index, outlier in enumerate(row["box"].get("outliers", []), 1):
+                        outlier_source = outlier.get("source") if isinstance(outlier, dict) else None
+                        validate_operand(outlier_source, label + ".outlier%d" % out_index, panel_group=panel_group, group_identity=group_identity)
+                _validate_derived_row(row, label, issues, numeric_chart=numeric_chart)
+                derived_operation = (source.get("transformation") or {}).get("operation")
+                aggregation = panel.get("aggregate")
+                if aggregation is not None:
+                    expected_operation = str(aggregation.get("statistic", "mean")).lower() if isinstance(aggregation, dict) else None
+                    if derived_operation != expected_operation:
+                        issues.append({"field": label + ".aggregate", "reason": "compiled row does not implement the panel's declared aggregate statistic", "expected": expected_operation, "actual": derived_operation, "blocking": True})
+                    elif isinstance(aggregation, dict) and "error_type" in aggregation:
+                        requested_aggregate_error = _error_type(aggregation.get("error_type"))
+                        actual_aggregate_error = _error_type((source.get("transformation") or {}).get("error"))
+                        if requested_aggregate_error == "NONE":
+                            requested_aggregate_error = None
+                        if actual_aggregate_error == "NONE":
+                            actual_aggregate_error = None
+                        if requested_aggregate_error != actual_aggregate_error:
+                            issues.append({"field": label + ".error_type", "reason": "compiled aggregate error differs from the explicit aggregate declaration", "expected": requested_aggregate_error, "actual": actual_aggregate_error, "blocking": True})
+                if panel.get("chart_type") == "box" and derived_operation != "boxplot":
+                    issues.append({"field": label + ".box", "reason": "compiled box panel contains a row without verified boxplot operands/statistics", "blocking": True})
+                if derived_operation in {"mean", "median"}:
+                    expected_error_type = _error_type((source.get("transformation") or {}).get("error"))
+                    declared_error_type = series.get("error_type") or panel.get("error_type")
+                    if expected_error_type in {"SD", "SEM"} and declared_error_type != expected_error_type:
+                        issues.append({"field": label + ".error_type", "reason": "series/panel error semantics differ from the verified aggregate calculation", "expected": expected_error_type, "actual": declared_error_type, "blocking": True})
+                if not operands_present and not source.get("transformation") and as_float(row.get("y")) is not None and not _same_raw(row.get("y"), source.get("raw_value")):
+                    issues.append({"field": label + ".y", "reason": "normalized y differs from source raw_value without a declared transformation", "blocking": True})
+            if panel_group and len(seen_identities) > 1 and group_identity is None:
+                issues.append({"field": "panels.%s.%s.group_identity" % (panel.get("panel_id"), series.get("name")), "reason": "one display series contains multiple structured source-group identities", "blocking": True})
     return issues, evidence
+
+
+def _validate_compiled_declarations(spec, issues):
+    """Check declarations whose reapplication is skipped for an already-compiled spec."""
+    for panel in spec.get("panels", []):
+        for series in panel.get("series", []):
+            transform = series.get("transform") or panel.get("transform")
+            if not transform:
+                continue
+            label = "panels.%s.%s.transform" % (panel.get("panel_id"), series.get("name"))
+            if not isinstance(transform, dict):
+                issues.append({"field": label, "reason": "compiled affine declaration must be an object", "blocking": True})
+                continue
+            if transform.get("operation", "affine") != "affine":
+                issues.append({"field": label + ".operation", "reason": "unknown transformation operation: %s" % transform.get("operation"), "blocking": True})
+                continue
+            factor = as_float(transform.get("scale", 1.0))
+            offset = as_float(transform.get("offset", 0.0))
+            if factor is None or factor == 0:
+                issues.append({"field": label + ".scale", "reason": "compiled affine scale must be finite and nonzero", "blocking": True})
+            if offset is None:
+                issues.append({"field": label + ".offset", "reason": "compiled affine offset must be finite", "blocking": True})
+            if factor is None or factor == 0 or offset is None:
+                continue
+            unit_declaration = _affine_unit_declaration(transform)
+            for row_index, row in enumerate(series.get("rows", []), 1):
+                source = row.get("source") if isinstance(row.get("source"), dict) else {}
+                chain = source.get("transformation_chain") or ([source.get("transformation")] if source.get("transformation") else [])
+                matches = any(
+                    isinstance(step, dict) and step.get("operation") == "affine" and
+                    _close_number(step.get("scale", 1.0), factor) and
+                    _close_number(step.get("offset", 0.0), offset) and
+                    all(step.get(key) == value for key, value in unit_declaration.items())
+                    for step in chain
+                )
+                if not matches:
+                    issues.append({"field": label + "[%d]" % row_index, "reason": "compiled source chain does not contain the declared affine scale/offset and unit metadata", "blocking": True})
 
 
 def compile_spec(raw_spec, case_id, tables, confirmed=False, manifest=None):
@@ -814,20 +1283,30 @@ def compile_spec(raw_spec, case_id, tables, confirmed=False, manifest=None):
             issues.append({"field": "panels.%s.series" % panel.get("panel_id"), "reason": "panel contains no series", "blocking": True})
     if raw_spec.get("compilation_status") != "compiled":
         _apply_transforms(spec, issues)
+    else:
+        _validate_compiled_declarations(spec, issues)
     spec["compilation_status"] = "compiled"
     for panel in spec.get("panels", []):
         for series in panel.get("series", []):
             seen = set()
             for row in series.get("rows", []):
-                key = quote_cell(row.get("x"))
-                if panel.get("chart_type") in {"bar", "heatmap"} and key in seen:
-                    issues.append({"field": "panels.%s.%s.rows" % (panel.get("panel_id"), series.get("name")), "reason": "duplicate x/category coordinate would occlude a mark; aggregate explicitly or correct source selection", "blocking": True})
-                seen.add(key)
                 value, error = as_float(row.get("y")), as_float(row.get("err"))
+                if row.get("n") is not None and (type(row.get("n")) is not int or row.get("n") <= 0):
+                    issues.append({"field": "panels.%s.%s.rows.n" % (panel.get("panel_id"), series.get("name")), "reason": "n must be a strict positive integer; booleans and fractional values are not sample sizes", "blocking": True})
+                finite_y = value is not None and math.isfinite(value)
+                finite_x = as_float(row.get("x")) is not None
+                numeric_x = panel.get("chart_type") == "scatter" or panel.get("x_scale") == "log"
+                plottable = finite_y and (not numeric_x or finite_x)
+                key = _identity_key(row.get("x"))
+                if plottable and panel.get("chart_type") in {"bar", "heatmap", "box"} and key in seen:
+                    issues.append({"field": "panels.%s.%s.rows" % (panel.get("panel_id"), series.get("name")), "reason": "duplicate x/category coordinate among finite plottable rows would occlude a mark; aggregate explicitly or correct source selection", "blocking": True})
+                if plottable:
+                    seen.add(key)
                 if panel.get("y_scale") == "log" and (value is not None and value <= 0 or error is not None and value is not None and value - error <= 0):
                     issues.append({"field": "panels.%s.%s.rows" % (panel.get("panel_id"), series.get("name")), "reason": "log y scale requires positive values and positive lower error bounds", "blocking": True})
                 if panel.get("x_scale") == "log" and (as_float(row.get("x")) is None or as_float(row.get("x")) <= 0):
                     issues.append({"field": "panels.%s.%s.rows" % (panel.get("panel_id"), series.get("name")), "reason": "log x scale requires numeric positive coordinates", "blocking": True})
+    # compiled prevents reapplication only; all derivations and cells are verified here.
     source_issues, evidence = validate_sources(spec, tables, manifest=manifest)
     issues.extend(source_issues)
     return spec, issues, evidence
